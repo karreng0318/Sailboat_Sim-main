@@ -20,7 +20,7 @@ YAW_TIMECONSTANT    = param_dict['boat']['yaw_timeconstant']
 
 
 class heading_controller(object):
-    def __init__(self, sample_time, factor=None, speed_adaption=.3, max_rudder_angle=15./180*pi):
+    def __init__(self, sample_time, factor=None, speed_adaption=.3, max_rudder_angle=75./180*pi):
         # params:
         self.sample_time = sample_time
         self.speed_adaption = speed_adaption
@@ -31,17 +31,17 @@ class heading_controller(object):
         self.max_rudder_angle = max_rudder_angle
         
         # controller params:
-        self.KP = .81#.67 sampletime 0.5
+        self.KP = .1#.67 sampletime 0.5
         self.KI = .17#0.07
-        self.KD = 1.25#1.04
+        self.KD = .25#1.04
         
-        self.KP = .5
-        self.KI = .1
-        self.KD = .9
+        self.KP = 0.05
+        self.KI = 0.01
+        self.KD = .009
         
         # discrete controller sample_time 1s
         
-        #self.KP = 2.92
+        #self.KP = 2.92direct_sail = sail_angle(apparent_wind.angle, apparent_wind.speed, SAIL_STRETCHING)
         #self.KD = 2.77
         #self.KI = 1.08 / sample_time
         # discrete controller sample_time 2s
@@ -80,8 +80,8 @@ class heading_controller(object):
         
         # weigth matrices for riccati design
         if Q is None:
-            Q = diag([1E-1, 1, 0.3])
-            r = ones((1,1))*30
+            Q = diag([1E-1, 10, 0.3])
+            r = ones((1,1))*90
         
         #Q = diag([1E-1, 1, 0.3])
         #r = ones((1,1))*1000
@@ -94,7 +94,7 @@ class heading_controller(object):
             self.KP = K[0]
             self.KD = K[1]
             self.KI = -K[2]
-        print(K)
+        print('controller gains', K)
         
         return list(K)
     

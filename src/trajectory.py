@@ -29,6 +29,7 @@ def nearest_waypoint(pos, waypoints,visited) -> Tuple[int, Tuple[float, float], 
 		if dist < min_dist and wp not in visited:
 			min_dist = dist
 			min_idx = i
+	#visited.add(waypoints[min_idx])	
 	return min_idx, (float(waypoints[min_idx][0]), float(waypoints[min_idx][1]))
 
 

@@ -69,7 +69,7 @@ simulator: {
         vel_y: 0, # [m/s]
         vel_z: 0, # [m/s]
 
-        yaw:   0,
+        yaw:   -.570796327, # [rad]
         pitch: 0,
         roll:  0,
 
@@ -80,8 +80,8 @@ simulator: {
         latitude:     18.306292, # [deg]
         longitude:   -64.951150, # [deg]
 
-        wind_strength:   5.0,  # [m/s] 5.0 m/s ~= 4-5 bft
-        wind_direction:  45.0, # [deg] wind from north-north-east
+        wind_strength:   10.0,  # [m/s] 5.0 m/s ~= 4-5 bft
+        wind_direction:  0.0, # [deg] wind from north-north-east
 
         wave_direction: 220.0,  # [deg] unused, keep for the future
         wave_length:      2.0,  # [m]   unused

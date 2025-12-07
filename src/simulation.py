@@ -6,9 +6,49 @@
 ###################################################################################################
 # Standard import
 from sys         import argv
-from math        import pi, sin, cos, atan, atan2, sqrt, copysign, degrees, radians, modf
+from math        import pi, sin as math_sin, cos as math_cos, atan, atan2 as math_atan2, sqrt as math_sqrt, copysign, degrees, radians, modf
 from collections import namedtuple
 from time import perf_counter
+
+# Import CasADi for symbolic computation support
+import casadi as ca
+
+# Create CasADi-aware wrappers for trig functions
+def sin(x):
+    """Sin that works with both numeric and CasADi symbolic types."""
+    try:
+        if isinstance(x, (ca.SX, ca.MX, ca.DM)):
+            return ca.sin(x)
+    except Exception:
+        pass
+    return math_sin(x)
+
+def cos(x):
+    """Cos that works with both numeric and CasADi symbolic types."""
+    try:
+        if isinstance(x, (ca.SX, ca.MX, ca.DM)):
+            return ca.cos(x)
+    except Exception:
+        pass
+    return math_cos(x)
+
+def atan2(y, x):
+    """Atan2 that works with both numeric and CasADi symbolic types."""
+    try:
+        if isinstance(y, (ca.SX, ca.MX, ca.DM)) or isinstance(x, (ca.SX, ca.MX, ca.DM)):
+            return ca.atan2(y, x)
+    except Exception:
+        pass
+    return math_atan2(y, x)
+
+def sqrt(x):
+    """Sqrt that works with both numeric and CasADi symbolic types."""
+    try:
+        if isinstance(x, (ca.SX, ca.MX, ca.DM)):
+            return ca.sqrt(x)
+    except Exception:
+        pass
+    return math_sqrt(x)
 
 
 ###################################################################################################
@@ -16,7 +56,6 @@ from time import perf_counter
 import numpy as np
 import yaml
 from scipy.integrate import ode
-
 
 ###################################################################################################
 # Load simulation parameters
@@ -154,7 +193,55 @@ def sign(value):
 
     return: The sign of value {-1, 0, 1}
     '''
-    return copysign(1, value) if value != 0 else 0
+    # Be permissive: support numeric (float, np) and CasADi symbolic types.
+    try:
+        # If CasADi is available and value is a CasADi type, use casadi.sign
+        import casadi as ca
+        if isinstance(value, (ca.SX, ca.MX, ca.DM)):
+            # casadi.sign returns -1, 0, or 1 for symbolic expressions
+            return ca.sign(value)
+    except Exception:
+        # If casadi not available or other error, fall back to numeric handling
+        pass
+
+    # Numeric fallback: avoid boolean checks that fail for symbolic values
+    try:
+        # Convert to float if possible
+        valf = float(value)
+        return copysign(1, valf) if valf != 0.0 else 0
+    except Exception:
+        # As a safe fallback for unexpected types, try simple comparison
+        try:
+            return copysign(1, value) if value != 0 else 0
+        except Exception:
+            # Last resort: return 0
+            return 0
+
+
+def safe_divide(numerator, denominator, default=0):
+    ''' Safely divide two values, handling both numeric and CasADi symbolic types.
+    
+    param numerator: The numerator
+    param denominator: The denominator  
+    param default: Value to return if denominator is zero (for numeric) or safe division (for symbolic)
+    
+    return: numerator / denominator, or handled safely if denominator ~ 0
+    '''
+    try:
+        import casadi as ca
+        if isinstance(numerator, (ca.SX, ca.MX, ca.DM)) or isinstance(denominator, (ca.SX, ca.MX, ca.DM)):
+            # For symbolic, use ca.if_else to avoid division by zero
+            return ca.if_else(ca.fabs(denominator) < 1e-10, default, numerator / denominator)
+    except Exception:
+        pass
+    
+    # Numeric: check if denominator is small and return default if so
+    try:
+        if abs(denominator) < 1e-10:
+            return default
+        return numerator / denominator
+    except Exception:
+        return default
 
 
 def calculate_apparent_wind(yaw, vel_x, vel_y, true_wind,roll):
@@ -190,24 +277,46 @@ def calculate_sail_force(roll, wind, sail_angle):
 
     return: The force applied on the sail by the wind
     '''
+    try:
+        import casadi as ca
+        is_symbolic = isinstance(wind.angle, (ca.SX, ca.MX, ca.DM)) or isinstance(sail_angle, (ca.SX, ca.MX, ca.DM))
+    except Exception:
+        is_symbolic = False
+    
     # aoa : angle of attack
     aoa = wind.angle - sail_angle
-    if aoa * sail_angle < 0:
-        aoa = 0
-    # eff_aoa : effective angle of attack
-    eff_aoa = aoa
-    if aoa < -pi / 2:
-        eff_aoa = pi + aoa
-    elif aoa > pi / 2:
-        eff_aoa = -pi + aoa
+    if is_symbolic:
+        # Use ca.if_else for symbolic: if aoa * sail_angle < 0, set aoa to 0
+        aoa = ca.if_else(aoa * sail_angle < 0, 0, aoa)
+        # eff_aoa : effective angle of attack
+        eff_aoa = ca.if_else(aoa < -pi / 2, pi + aoa, ca.if_else(aoa > pi / 2, -pi + aoa, aoa))
+    else:
+        # Numeric: use normal Python if
+        if aoa * sail_angle < 0:
+            aoa = 0
+        # eff_aoa : effective angle of attack
+        eff_aoa = aoa
+        if aoa < -pi / 2:
+            eff_aoa = pi + aoa
+        elif aoa > pi / 2:
+            eff_aoa = -pi + aoa
 
     pressure = (AIR_DENSITY / 2) * wind.speed**2 * cos(roll * cos(sail_angle))**2
 
-    friction = 3.55 * sqrt(AIR_VISCOSITY / (wind.speed * SAIL_LENGTH)) \
-               if wind.speed != 0                                      \
-               else 0
+    # Safe division: use ca.if_else for symbolic wind.speed to avoid division by zero
+    if is_symbolic:
+        friction = ca.if_else(ca.fabs(wind.speed) < 1e-10, 0, 
+                              3.55 * ca.sqrt(AIR_VISCOSITY / (wind.speed * SAIL_LENGTH)))
+    else:
+        friction = 3.55 * sqrt(AIR_VISCOSITY / (wind.speed * SAIL_LENGTH)) \
+                   if wind.speed != 0                                      \
+                   else 0
     
-    separation = 1-np.exp(-((abs(eff_aoa))/(pi/180*25))**2)
+    if is_symbolic:
+        # CasADi-safe: use ca.exp and ca.fabs
+        separation = 1 - ca.exp(-((ca.fabs(eff_aoa))/(pi/180*25))**2)
+    else:
+        separation = 1-np.exp(-((abs(eff_aoa))/(pi/180*25))**2)
     
     propulsion = (2 * pi * eff_aoa * sin(wind.angle)                                       \
                   -(friction + (4 * pi * eff_aoa**2 * separation) / SAIL_STRETCHING) * cos(wind.angle)) \
@@ -235,21 +344,39 @@ def calculate_lateral_force(vel_x, vel_y, roll, speed):
 
     return: The force applied to the lateral plane of the boat
     '''
+    try:
+        import casadi as ca
+        is_symbolic = isinstance(speed, (ca.SX, ca.MX, ca.DM))
+    except Exception:
+        is_symbolic = False
+    
     pressure = (WATER_DENSITY / 2) * speed**2 * cos(roll)**2
 
-    friction = 2.66 * sqrt(WATER_VISCOSITY / (speed * KEEL_LENGTH)) \
-               if speed != 0                                        \
-               else 0
+    # Safe division: handle both symbolic and numeric speed
+    if is_symbolic:
+        friction = ca.if_else(ca.fabs(speed) < 1e-10, 0,
+                              2.66 * ca.sqrt(WATER_VISCOSITY / (speed * KEEL_LENGTH)))
+    else:
+        friction = 2.66 * sqrt(WATER_VISCOSITY / (speed * KEEL_LENGTH)) \
+                   if speed != 0                                        \
+                   else 0
 
     #     aoa :           angle of attack
     # eff_aoa : effective angle of attack
     eff_aoa = aoa = atan2(vel_y, vel_x)
-    if aoa < -pi / 2:
-        eff_aoa = pi + aoa
-    elif aoa > pi / 2:
-        eff_aoa = -pi + aoa
     
-    separation = 1-np.exp(-((abs(eff_aoa))/(pi/180*25))**2)
+    if is_symbolic:
+        # Use ca.if_else for symbolic aoa
+        eff_aoa = ca.if_else(aoa < -pi / 2, pi + aoa, ca.if_else(aoa > pi / 2, -pi + aoa, aoa))
+        # CasADi-safe: use ca.exp and ca.fabs
+        separation = 1 - ca.exp(-((ca.fabs(eff_aoa))/(pi/180*25))**2)
+    else:
+        # Numeric: use normal Python if
+        if aoa < -pi / 2:
+            eff_aoa = pi + aoa
+        elif aoa > pi / 2:
+            eff_aoa = -pi + aoa
+        separation = 1-np.exp(-((abs(eff_aoa))/(pi/180*25))**2)
 
     # Identical calculation for x and y
     tmp = -(friction + (4 * pi * eff_aoa**2 * separation) / KEEL_STRETCHING)
@@ -284,7 +411,7 @@ def calculate_wave_impedance(vel_x, speed):
 
     return: The force applied to the rudder of the boat
     '''
-    print(f"vel_x: {vel_x}, speed: {speed}")
+    #print(f"vel_x: {vel_x}, speed: {speed}")
     return -sign(vel_x) * speed**2 * (speed / HULL_SPEED)**2 * WAVE_IMPEDANCE_INVARIANT
 
 
@@ -414,7 +541,7 @@ def solve(time, boat):
     speed             = sqrt(vel_x**2 + vel_y**2)# + vel_z**2)
     wave_influence    = calculate_wave_influence(pos_x, pos_y, yaw, wave, time)
 
-    print(wave_influence)
+    #print(wave_influence)
     apparent_wind     = calculate_apparent_wind(yaw, vel_x, vel_y, true_wind, roll)
 
     # sail angle is determined from rope length and wind direction
@@ -425,7 +552,7 @@ def solve(time, boat):
     hydrostatic_force, x_hs, y_hs = calculate_hydrostatic_force(pos_z, roll, pitch, wave_influence)
     
     wave_impedance    = calculate_wave_impedance(vel_x, speed)
-    print(f"Wave impedance: {wave_impedance}")
+    #print(f"Wave impedance: {wave_impedance}")
     rudder_force      = calculate_rudder_force(speed, rudder_angle)
     lateral_force, lateral_separation     = calculate_lateral_force(vel_x, vel_y, roll, speed)
     #lateral_separation = 0
@@ -439,7 +566,7 @@ def solve(time, boat):
     delta_pitch = pitch_rate * cos(roll) - yaw_rate * sin(roll)
     delta_yaw   = yaw_rate * cos(roll) + pitch_rate * sin(roll)
     
-    print(hydrostatic_force,x_hs,y_hs)
+    #print(hydrostatic_force,x_hs,y_hs)
     delta_vel_x = delta_yaw * vel_y + (sail_force.x + lateral_force.x + rudder_force.x + damping.x + wave_impedance + hydrostatic_force.x) / MASS
      
     delta_vel_y = -delta_yaw * vel_x + \

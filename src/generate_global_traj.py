@@ -1,18 +1,22 @@
 import numpy as np
-from scipy.interpolate import make_interp_spline
+from scipy.interpolate import make_interp_spline, splprep, splev
 import matplotlib.pyplot as plt
 from trajectory import*
 import math
 
 
 
-def generate_global_trajectory(P1= [0.0, 0.0],P2= [1000.0, 50.0],P3=[1500.0, 75.0],P4=[1750.0, 250.0],P5=[2000.0, 50.0],P6=[2500.0, 0.0], N = 10000):
-    X = np.array([ P1[0], P2[0], P3[0], P4[0], P5[0], P6[0]])*0.5
-    Y = np.array([P1[1], P2[1], P3[1], P4[1], P5[1], P6[1]])*0.5
-    Sp = make_interp_spline(X, Y, k=3)  # B-spline object
-    X_new = np.linspace(X.min(), X.max(), N)
-    Y_new = Sp(X_new)
+def generate_global_trajectory(P1= [0.0, 0.0],P2= [100.0, 110.0],P3=[300.0, 330.0],P4=[550.0, 450.0],P5=[600.0, 270.0],P6=[700.0, 350.0], P7=[900.0, 250.0],N = 10000):
+    X = np.array([ P1[0], P2[0], P3[0], P4[0], P5[0], P6[0],P7[0]])*.1
+    Y = np.array([P1[1], P2[1], P3[1], P4[1], P5[1], P6[1],P7[1]])*.1
+    #Sp = make_interp_spline(X, Y, k=3)  # B-spline object
+    #X_new = np.linspace(X.min(), X.max(), N)
+    #Y_new = Sp(X_new)
+
+    tck, u = splprep([X, Y], s=100) # s=0 for interpolation (passing through all points)
     # Example implementation: a simple straight line trajectory
+    u_new = np.linspace(u.min(), u.max(), N) # 1000 points for a smooth curve
+    X_new, Y_new = splev(u_new, tck)
     trajectory = []
     for i in range(N):
         waypoint = (X_new[i], Y_new[i])

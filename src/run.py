@@ -3,6 +3,8 @@ from heading_controller import heading_controller
 from generate_global_traj import generate_global_trajectory
 from simulation import *
 from obstacles import Obstacle_Object
+from sail_angle_optimal import*
+import mpc_path_planner
 try:
     from waves import JONSWAP
 except Exception:
@@ -12,10 +14,18 @@ try:
 except Exception:
     GustGenerator = None
 from numpy import *
+import numpy as np
+from gpu_backend import xp, to_cpu, to_gpu, HAS_CUPY
+import builtins
 import matplotlib.pyplot as plt
 from sail_angle import sail_angle
 from time import perf_counter
 from trajectory import*
+from mpc_path_tracker import *
+import mpc_path_tracker_lin as mpc_lin
+import mpc_linear_from_yaml as mpc_yaml
+import csv
+
 
 
 deq = solve
@@ -23,16 +33,16 @@ len_wp = 5000*2
 global_traj,_,_ = generate_global_trajectory()
 visited = set()
 def main():
-    
     save=True
     #save=False
-
     
     scenario_1(save=save)
     visited = set()
     """scenario_0(save=save)"""
     
     plt.show()
+
+
 
 def deq_sparse(time, state):
     # ignore pitch and heave oscillations (not really needed)
@@ -60,7 +70,7 @@ def init_integrator(x0, sampletime, sparse=False):
     integrator = ode(fun).set_integrator('dopri5')    
     integrator.set_initial_value(x0, 0)
     # init heading controller
-    controller = heading_controller(sampletime, max_rudder_angle=15*pi/180)
+    controller = heading_controller(sampletime, max_rudder_angle=85*pi/180)
     controller.calculate_controller_params(YAW_TIMECONSTANT)
     
     return integrator, controller
@@ -78,14 +88,47 @@ def scenario_1(save=False):
     environment[SAIL_ANGLE] = 0. /180 * pi
     environment[RUDDER_ANGLE] = 0
     environment[WAVE] = Wave(0.01, 0, 0)
+    # create an MPC tracker instance (use MPCConfig for clarity)
+    # whether to also run the older mpc_path_planner (Opti-based). Disable by default to avoid solver noise.
+    USE_OLD_MPC = False
+
+    # Choose MPC backend: linear (old), linear-from-yaml, or nonlinear
+    USE_LINEAR_MPC = True
+    USE_LINEAR_FROM_YAML = True
+
+    mpc_cfg = MPCConfig(horizon=50, dt=0.1)
+    if USE_LINEAR_MPC:
+        if USE_LINEAR_FROM_YAML:
+            try:
+                # Use YAML-based linear MPC (lightweight LQR MPC)
+                mpc_tracker = mpc_yaml.LinearMPCFromYAML(mpc_yaml.LinearMPCConfig(horizon=mpc_cfg.horizon, dt=mpc_cfg.dt))
+            except Exception:
+                try:
+                    mpc_tracker = mpc_lin.MPCPathTracker(config=mpc_cfg)
+                except Exception:
+                    mpc_tracker = MPCPathTracker(config=mpc_cfg)
+        else:
+            try:
+                mpc_tracker = mpc_lin.MPCPathTracker(config=mpc_cfg)
+            except Exception:
+                # fallback to nonlinear if linear instantiation fails
+                mpc_tracker = MPCPathTracker(config=mpc_cfg)
+    else:
+        mpc_tracker = MPCPathTracker(config=mpc_cfg)
+
     sim_wave = True
-    sim_obstacles = True
+    sim_obstacles = False
 
     if sim_obstacles:
-        obs1 = Obstacle_Object(init_pos=(20.0, 20.0), init_vel=(0.1, 0.5), radius=5.0, type="circle", color=(255,0,0), acc=(0.0,0.0))
-        obs2 = Obstacle_Object(init_pos=(60.0, -10.0), init_vel=(0.5, 1.0), radius=7.0, type="circle", color=(0,255,0), acc=(0.0,0.0))
-        obs3 = Obstacle_Object(init_pos=(10.0, 30.0), init_vel=(0.0, 0.0), radius=6.0, type="circle", color=(0,0,255), acc=(0.0,0.0))
-        obstacles = [obs1, obs2, obs3]
+        obs1 = Obstacle_Object(init_pos=(100.0, 50.0), init_vel=(0.0, 0.0), radius=50.0, type="Obj1", color=(255,0,0), acc=(0.0,-0.0))
+        obs2 = Obstacle_Object(init_pos=(10.0, 10.0), init_vel=(.05, -0.05), radius=70.0, type="Obj2", color=(0,255,0), acc=(0.0,0.0))
+        obs3 = Obstacle_Object(init_pos=(150.0, 150.0), init_vel=(0.0, 0.0), radius=60.0, type="Obj3", color=(0,0,255), acc=(0.0,0.0))
+        obs4 = Obstacle_Object(init_pos=(250.0, 135.0), init_vel=(-0.1, -0.1), radius=20.0, type="Obj4", color=(125,125,0), acc=(0.0,0.0))
+        obs5 = Obstacle_Object(init_pos=(450.0, 150.0), init_vel=(-0.1, 0.2), radius=15.0, type="Obj5", color=(240,25,25), acc=(0.0,0.0))
+        obs6 = Obstacle_Object(init_pos=(35.0, 100.0), init_vel=(0.0, 0.0),radius=30.0, type="Obj6", color=(125,0,55), acc=(0.0,0.0))
+        obs7 = Obstacle_Object(init_pos=(40.0, 70.0), init_vel=(0.0, 0.0), radius=40.0, type="Obj7", color=(100,120,0), acc=(0.0,0.0))
+        obs8 = Obstacle_Object(init_pos=(350.0, 350.0), init_vel=(0.0, 0.0), radius=50.0, type="Obj8", color=(200,100,5), acc=(0.0,0.0))
+        obstacles = [obs1, obs2, obs3, obs4, obs5, obs6, obs7, obs8]
         # store obstacles in the designated environment slot
         environment[OBSTACLES] = obstacles
 
@@ -136,10 +179,7 @@ def scenario_1(save=False):
                     plt.show(block=False)
 
             # call visualization with moderate resolution (non-blocking)
-            try:
-                plot_wave_snapshot(pm, center=(0,0), extent=50.0, nx=100, ny=100, t0=0.0)
-            except Exception as e:
-                print(f"Wave snapshot plotting failed: {e}")
+            
         else:
             environment[WAVE] = Wave(length=1., amplitude=.05, direction=0)
         append = "_wave"
@@ -148,14 +188,15 @@ def scenario_1(save=False):
     environment[TRUE_WIND] = wind
     
     # simulation params
-    t_end = 1000
+    t_end = 200.0
     #t_end = 57.
     sampletime = .1
-    sail_sampletime = 2.
+    sail_sampletime = 0.5
     N_steps = int(t_end / sampletime)
     # initial values
     x0 = zeros(n_states)
     x0[VEL_X] = 0.
+    ref_head = 0.0
     
     if actor_dynamics:
         x0[SAIL_STATE] = 48*pi/180
@@ -172,7 +213,7 @@ def scenario_1(save=False):
     
     controller2 = heading_controller(sampletime)
 
-    controller2.calculate_controller_params(YAW_TIMECONSTANT, Q=diag([1E-1, 1, 5]), r=ones((1,1))*1000)
+    controller2.calculate_controller_params(YAW_TIMECONSTANT, Q=diag([1E-1, 100, 25])*0.001, r=ones((1,1))*1000)
 
 
     def set_predefined_sail_angle():
@@ -196,6 +237,7 @@ def scenario_1(save=False):
         return predefined_sail_angle
     
     sail_angle = set_predefined_sail_angle2()
+    
 
     gust_gen = None
     try:
@@ -206,19 +248,26 @@ def scenario_1(save=False):
         gust_gen = GustGenerator(tau=gusts_cfg.get('tau', 5.0), sigma=gusts_cfg.get('sigma', 1.0), seed=gusts_cfg.get('seed', None))
 
     reset_interval = gusts_cfg.get('reset_interval', 20.0) if isinstance(gusts_cfg, dict) else 20.0
-    x, t, separation, keel, sail_force, sail, r = simulate(N_steps, x, t, r, sail, environment, controller, 
-                                                            integrator, sampletime, sail_sampletime, global_traj, wind, sail_angle, gust_gen, reset_interval, sim_obstacles)
-    x2, t2, separation2, keel2, sail_force2, sail2, r2 = simulate(N_steps, x2, t2, r2, sail, environment, controller, 
-                                                            integrator2, sampletime, sail_sampletime, global_traj, wind, sail_angle, None, None, False)
-    
-    
-    plots_manoevers(t, x, r, sail, ref_heading, save, sail_force=sail_force, keel_force=keel, separation=separation, wind=wind, append=append)
+    x, t, separation, keel, sail_force, sail, r , obstacle_pos= simulate(N_steps, x, t, r, sail, environment, controller2, 
+                                                            integrator, sampletime, sail_sampletime, global_traj, wind, sail_angle, gust_gen, reset_interval, sim_obstacles, mpc_tracker, ref_heading)
+    #x2, t2, separation2, keel2, sail_force2, sail2, r2 , obstacle_pos2= simulate(N_steps, x2, t2, r2, sail, environment, controller2, 
+    #                                                       integrator2, sampletime, sail_sampletime, global_traj, wind, sail_angle, None, None, False,mpc_tracker)
+
+    with open('Inputs.csv', 'w', newline='') as csvfile:
+    # Create a writer object
+        writer = csv.writer(csvfile)
+        writer.writerow(['Time', 'X Position', 'Y Position', 'Heading', 'Rudder Angle', 'Sail Angle'])
+        for i in range(N_steps + 1):
+            writer.writerow([t[i], x[POS_X, i], x[POS_Y, i], x[YAW, i], r[i], sail[i]])
+
+
+    plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=sail_force, keel_force=keel, separation=separation, wind=wind, append=append,obstacle_positions = obstacle_pos,global_trajectory=global_traj)
 
 
     
     
 
-def plots_manoevers(t, x, r, sail, ref_heading, save, sail_force=None, keel_force=None, separation=None, wind=None, append=""):
+def plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=None, keel_force=None, separation=None, wind=None, append="",obstacle_positions= None,global_trajectory=None):
     # plots
     if save:
         os.makedirs('figs', exist_ok=True)    
@@ -239,10 +288,54 @@ def plots_manoevers(t, x, r, sail, ref_heading, save, sail_force=None, keel_forc
     fig_traj, ax_traj = plot_series(x[POS_X, :], x[POS_Y, :], xlabel='$x_g$ / m', ylabel='$y_g$ / m')
     plot_arrows(x[POS_X, :], x[POS_Y, :], x[YAW, :], fig=fig_traj, ax=ax_traj, color='red')
     ax_traj.plot(x[POS_X, 0], x[POS_Y, 0], 'xb', markersize=10)
-    ax_traj.arrow(0, -25, wind.x, wind.y, head_width=1.5, head_length=3, width=.5, fc='green', ec='green')
+    ax_traj.arrow(0, -25, wind.x, wind.y, head_width=1.5, head_length=30, width=1, fc='green', ec='green')
     
-    #ax_traj.legend(['route', 'start', 'wind'])
-    
+    ax_traj.legend(['route', 'start', 'wind'])
+    x_traj = np.zeros(len(global_trajectory))
+    y_traj = np.zeros(len(global_trajectory))
+    for i in range(len(global_trajectory)):
+        x_traj[i] = global_trajectory[i][0]
+        y_traj[i] = global_trajectory[i][1]
+
+        
+    print(x_traj, y_traj)
+    ax_traj.plot(x_traj, y_traj, 'g--', label='Global Trajectory')
+    color = None
+    if obstacle_positions is not None:
+        # try to get obstacle objects for colors/labels from the environment
+        obs_list = None
+        try:
+            obs_list = environment[OBSTACLES] if OBSTACLES < len(environment) else None
+        except Exception:
+            obs_list = None
+        plot_obstacles = False
+        if plot_obstacles:
+
+            for j in range(obstacle_positions.shape[0]):
+                xs = obstacle_positions[j, 0, :]
+                ys = obstacle_positions[j, 1, :]
+
+                
+                label = f'obs {j}'
+                if obs_list is not None and j < len(obs_list):
+                    try:
+                        c = obs_list[j].get_color()
+                        color = tuple([v/255. for v in c])  # normalize
+                        # use obstacle type or fallback label
+                        label = getattr(obs_list[j], 'type', label)
+                    except Exception:
+                        color = None
+
+                # plot only points (no connecting line) and mark final position
+                ax_traj.scatter(xs, ys, s=1, color=color, label=label)
+                ax_traj.scatter(xs[-1], ys[-1], marker='o', color=color)
+
+            # show legend for obstacles
+            try:
+                ax_traj.legend()
+            except Exception:
+                pass
+
     # heading plot
     heading_data = [x[YAW, :] + 2*pi, ref_heading, arctan2(x[VEL_Y, :], x[VEL_X, :])]
     heading_labels = ['Heading', 'Reference', 'Drift']
@@ -299,7 +392,7 @@ def scenario_0(save=False):
     integrator, controller = init_integrator(x0, sampletime)
     sail_angle = np.ones(N_steps) * 48*pi/180 # set_predefined_sail_angle()
     
-    x, t, separation, keel, sail_force, sail, r = simulate(N_steps, x, t, r, sail, environment, 
+    x, t, separation, keel, sail_force, sail, r , obstacle_pos= simulate(N_steps, x, t, r, sail, environment, 
                                                            controller, integrator, sampletime, sail_sampletime, global_traj, wind, sail_angle, False)
     
     
@@ -320,39 +413,47 @@ def plot_leeways(t, separation, vx, vy):
     ax.set_ylim([0, 1])
     return fig, ax
     
-def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sampletime, sail_sampletime, trajectory, wind=None, predefined_sail_angle=None, gust_gen=None, reset_interval=None, sim_obstacles=False):
+def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sampletime, sail_sampletime, trajectory, wind=None, predefined_sail_angle=None, gust_gen=None, reset_interval=None, sim_obstacles=False, mpc_tracker=None, ref_heading_arr=None):
     t1 = perf_counter()
     last_reset_time = 0.0
 
-            
-    for i in range(N_steps):
-        # apply gusts to true wind if a gust generator is provided
-        if sim_obstacles:
-            try:
-                obs_list = environment[OBSTACLES]
-                n_obs = len(obs_list)
-                    # Prepare obstacle tracking if requested
-                    obstacle_positions = None
-                    obs_list = None
-                    if sim_obstacles:
-                        try:
-                            obs_list = environment[OBSTACLES]
-                            n_obs = len(obs_list)
-                            # shape: (n_obs, 2, N_steps+1)
-                            obstacle_positions = zeros((n_obs, 2, N_steps+1))
-                            for j, obs in enumerate(obs_list):
-                                pos = obs.get_pos()
-                                obstacle_positions[j, 0, 0] = pos[0]
-                                obstacle_positions[j, 1, 0] = pos[1]
-                        except Exception:
-                            obs_list = None
-                            obstacle_positions = None
+    # Prepare obstacle tracking once before the main loop (allocate arrays, record initial positions)
+    obstacle_positions = None
+    obs_list = None
+    # reference heading used by MPC (fallback initial value)
+    ref_head = 0.0
+    # command smoothing (low-pass) to reduce oscillations
+    last_applied_rudder = environment[RUDDER_ANGLE]
+    last_applied_sail = environment[SAIL_ANGLE]
+    cmd_smooth_alpha = 0.1  # lower -> heavier smoothing
+    if sim_obstacles:
+        try:
+            obs_list = environment[OBSTACLES] if OBSTACLES < len(environment) else None
+            if obs_list is None:
+                raise Exception('no obstacles in environment')
+            n_obs = len(obs_list)
+            # shape: (n_obs, 2, N_steps+1)
+            obstacle_positions = zeros((n_obs, 2, N_steps+1))
+            for j, obs in enumerate(obs_list):
+                try:
                     pos = obs.get_pos()
                     obstacle_positions[j, 0, 0] = pos[0]
                     obstacle_positions[j, 1, 0] = pos[1]
-            except Exception:
-                obs_list = None
-                obstacle_positions = None
+                except Exception:
+                    obstacle_positions[j, :, 0] = nan
+        except Exception:
+            obs_list = None
+            obstacle_positions = None
+
+    for i in range(N_steps):
+        # prepare defaults for gusts
+        gx = 0.0
+        gy = 0.0
+
+        # current simulation time (use integrator.t when available)
+        current_time = integrator.t if hasattr(integrator, 't') else (t[i] if i < t.shape[0] else i * sampletime)
+
+        # apply gusts to true wind if a gust generator is provided
         if gust_gen is not None:
             # periodic reset of gust generator
             current_time = integrator.t if hasattr(integrator, 't') else t[i] if i < t.shape[0] else i*sampletime
@@ -366,7 +467,7 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
                         # add gusts
                         wx = base_x + gx
                         wy = base_y + gy
-                        strength = np.sqrt(wx**2 + wy**2)
+                        strength = sqrt(wx**2 + wy**2)
                         direction = atan2(wy, wx)
                         environment[TRUE_WIND] = TrueWind(wx, wy, strength, direction)
                     except Exception:
@@ -375,10 +476,7 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
                     gust_gen.reset()
                 except Exception:
                     pass
-                    # Prepare obstacle tracking if requested
-                    obstacle_positions = None
-                    obs_list = None
-                    
+
             # original wind vector in global coords (wind.x, wind.y)
             try:
                 base_x = wind.x
@@ -386,89 +484,197 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
                 # add gusts
                 wx = base_x + gx
                 wy = base_y + gy
-                strength = np.sqrt(wx**2 + wy**2)
+                strength = sqrt(wx**2 + wy**2)
                 direction = atan2(wy, wx)
                 environment[TRUE_WIND] = TrueWind(wx, wy, strength, direction)
             except Exception:
                 # if wind unknown, ignore
                 pass
-        
+
         # rudder_angle calculation
         speed = sqrt(x[VEL_X, i]**2 + x[VEL_Y, i]**2) 
         drift = arctan2(x[VEL_Y, i], x[VEL_X, i])
+        # Use Python's built-in max (not numpy.max which was imported via `from numpy import *`)
+        lookahead_dist = builtins.max(20.0, float(speed) * 5.0)
+        # Ensure trajectory is a numpy array (generate_global_trajectory returns a list)
+        if not isinstance(trajectory, np.ndarray):
+            trajectory = np.array(trajectory)
+        # current boat position
+        pos = np.array([x[POS_X, i], x[POS_Y, i]])
+        # global_path: Nx2 or Nx3 array of waypoints
+        dists = np.linalg.norm(trajectory[:, :2] - pos[:2], axis=1)
+        candidates = np.where(dists > lookahead_dist)[0]
+        if len(candidates) == 0:
+            idx = -1  # Use last waypoint if none farther than lookahead
+        else:
+            idx = candidates[0]
+        global_Ref_local = trajectory[idx]
+        ##ref_heading = mpc_solver(pos_x, pos_y, yaw, vel_x, vel_y, roll, pitch, vel_z, roll_rate, pitch_rate, yaw_rate,
+        ##look_ahead_point, environment: dict, current_sail_angle, current_rudder_angle, prev_heading_reference,cur_time ):
+        ##  
 
-        
-        idx, wp = nearest_waypoint( [x[POS_X, i], x[POS_Y, i]], trajectory,visited)
-        #visited.add(wp)
+        # nearest_waypoint expects a sequence of hashable waypoints for the `visited` set check
+        waypoints_tuples = [ (float(pt[0]), float(pt[1])) for pt in trajectory[:, :2] ]
+        idx, wp = nearest_waypoint( [x[POS_X, i], x[POS_Y, i]], waypoints_tuples, visited)
 
         dist = math.sqrt( (wp[0]-x[POS_X, i])**2 + (wp[1]-x[POS_Y, i])**2 )
-        
+                  
         if dist < 10:
             next_wp = (int(idx) + 1) % len_wp
         else:
             next_wp = idx
+        #next_wp = (int(i)) % len_wp
         print('next wp', idx, wp, dist)
-        dx = float(trajectory[i][0]) - float(x[POS_X, i])
-        dy = float(trajectory[i][1]) - float(x[POS_Y, i])
-        ref_head = math.atan2(dy, dx)
-        
-        environment[RUDDER_ANGLE] = controller.control(ref_head, x[YAW, i], x[YAW_RATE, i], speed, x[ROLL, i], drift_angle=drift)
-        #if t[i] < 80:
-        r[i] = environment[RUDDER_ANGLE]
-        #else:
-            #r[i] = controller2.controll(ref_heading[i], x[YAW, i], x[YAW_RATE, i], speed, x[ROLL, i])#-.3 /180 *pi
-            #environment[RUDDER_ANGLE] = r[i]
-            
-        if not predefined_sail_angle is None:
-            sail[i] = predefined_sail_angle[i]
-            environment[SAIL_ANGLE] = sail[i]
-        else:
-            if not i%int(sail_sampletime/sampletime):
-                # use the (possibly gust-perturbed) true wind from the environment
-                current_wind = environment[TRUE_WIND] if environment[TRUE_WIND] is not None else wind
-                apparent_wind = calculate_apparent_wind(x[YAW, i], x[VEL_X, i], x[VEL_Y, i], current_wind, x[ROLL, i])        
-                environment[SAIL_ANGLE] = sail_angle(apparent_wind.angle, apparent_wind.speed, SAIL_STRETCHING)
-                
-                #print apparent_wind.angle/pi*180, wind.direction/pi*180, x[VEL_X, i], x[VEL_Y, i], wind.strength, apparent_wind.speed, x[YAW, i]/pi*180
-                
-                sail[i] = environment[SAIL_ANGLE]    
-                
-            else:
-                sail[i] = sail[i-1]
-            
-    
+        dx = float(trajectory[next_wp][0]) - float(x[POS_X, i])
+        dy = float(trajectory[next_wp][1]) - float(x[POS_Y, i])
+        ref_head_glob = math.atan2(dy, dx)
+        # record scalar reference heading for plotting / analysis
+        if ref_heading_arr is not None:
+            try:
+                ref_heading_arr[i] = ref_head_glob
+            except Exception:
+                pass
 
+        # Optionally run the older Opti-based MPC (kept for legacy/diagnostics)
+        # Disabled by default to avoid noisy IPOPT failures — set to True above to enable
+        if False:
+            mpc_opti_solver = mpc_path_planner.mpc_solver(
+                    x[POS_X, i], x[POS_Y, i], x[YAW,i], x[VEL_X, i], x[VEL_Y, i], x[ROLL, i], x[PITCH, i],x[VEL_Z, i], x[ROLL_RATE, i], x[PITCH_RATE, i], x[YAW_RATE, i],
+                    global_Ref_local, environment, ref_head, current_time)
+            try:
+                sol = mpc_opti_solver.solve()
+                # 4. Extract results
+                X_opt = sol.value(mpc_opti_solver.vars["X"])
+                U_opt = sol.value(mpc_opti_solver.vars["U"])
+                ref_head = U_opt[0, 0]  # first control input as reference heading
+                print("\n✅ MPC Solution Found! (old Opti MPC)")
+            except RuntimeError as e:
+                ref_head = ref_head_glob
+                print("\n❌ MPC Solver Failed (old Opti MPC):", e)
+
+        PI_controller = controller.control(ref_head_glob, x[YAW, i], x[YAW_RATE, i], speed, x[ROLL, i], drift_angle=drift)
+
+        rudder_cmd = environment[RUDDER_ANGLE]
+        sail_cmd = environment[SAIL_ANGLE]
+        traj_np = np.array(global_traj) if not isinstance(global_traj, np.ndarray) else global_traj
+        
+        
+        print("Rudder Control - MPC", rudder_cmd, " Heading Control - PI", PI_controller)
+        # use the (possibly gust-perturbed) true wind from the environment
+        current_wind = environment[TRUE_WIND] if environment[TRUE_WIND] is not None else wind
+        apparent_wind = calculate_apparent_wind(x[YAW, i], x[VEL_X, i], x[VEL_Y, i], current_wind, x[ROLL, i])
+        # Call MPC tracker (if provided) to compute optimal rudder/sail commands
+        if mpc_tracker is not None:
+            try:
+                rudder_cmd_mpc, sail_cmd_mpc, ok = mpc_tracker.solve(
+                    traj_np, next_wp, environment, current_time, True, x[:, i]
+                )
+                if ok:
+                    rudder_cmd = rudder_cmd_mpc
+                    sail_cmd = sail_cmd_mpc
+            except Exception as e:
+                # fallback to previous behavior on error
+                pass
+
+        if i % int(sail_sampletime / sampletime) == 0:
+            direct_sail = sail_angle(apparent_wind.angle, apparent_wind.speed, SAIL_STRETCHING)
+            print(" Sail Command:", sail_cmd*180/pi, " Sail Angle Direct:", direct_sail*180/pi)
+        else:
+            direct_sail = environment[SAIL_ANGLE]
+            direct_sail = sail_angle(apparent_wind.angle, apparent_wind.speed, SAIL_STRETCHING)
+            rudder_cmd = environment[RUDDER_ANGLE]
+            sail_cmd = environment[SAIL_ANGLE]
+        sail_opt = sail_angle_optimal(apparent_wind.angle, x[VEL_X, i], x[VEL_Y, i], x[ROLL, i])
         integrator.integrate(integrator.t+sampletime)
         t[i+1] = integrator.t
         x[:, i+1] = integrator.y
-        #print 'time', t[i]
+        
+        # Apply smoothing to commands before writing into environment
+        # Use predefined sail angle if provided, otherwise use smoothed MPC/direct command
+        applied_rudder = cmd_smooth_alpha * last_applied_rudder + (1.0 - cmd_smooth_alpha) * float(rudder_cmd)
+        if predefined_sail_angle is not None:
+            applied_sail = float(predefined_sail_angle[i])
+        else:
+            applied_sail = cmd_smooth_alpha * last_applied_sail + (1.0 - cmd_smooth_alpha) * float(sail_cmd)
+
+        # write into environment and history
+        environment[RUDDER_ANGLE] = applied_rudder
+        environment[SAIL_ANGLE] = applied_sail
+        last_applied_rudder = applied_rudder
+        last_applied_sail = applied_sail
+        r[i] = environment[RUDDER_ANGLE]
+        sail[i] = environment[SAIL_ANGLE]
+        # advance obstacles by sampletime and record their new positions (if any)
+        if obs_list is not None and obstacle_positions is not None:
+            for j, obs in enumerate(obs_list):
+                if j < 4:
+                    obs.update_pos(sampletime)
+                    pos = obs.get_pos()
+                    obstacle_positions[j, 0, i+1] = pos[0]
+                    obstacle_positions[j, 1, i+1] = pos[1]
+                else:
+                    vel = int(t[i+1]/2000)
+                    vel = vel%2
+                    rad = j*5*(t[i+1]/500)
+                    if vel ==0:
+                        vel = -1
+                    else:
+                        vel = 1
+                    if t[i+1] > 5000:
+                        rad = rad*10
+
+                    obs.update_circular_pos(rad, j*0.005*vel, t[i+1])
+                    pos = obs.get_pos()
+                    obstacle_positions[j, 0, i+1] = pos[0]
+                    obstacle_positions[j, 1, i+1] = pos[1]
+                if t[i+1]%150 ==0:
+                    pos = obs.get_pos()
+                    obs.random_reset( (pos[0] - 15,pos[0] + 15),(pos[1] - 10,pos[1] + 10), 10)
     print('computation time', perf_counter()-t1)
-    # forces
-    sail_force = np.zeros((2, x.shape[1]))
-    keel = np.zeros((2, x.shape[1]))
-    separation = np.zeros((x.shape[1]))
+    # forces (post-processing). Use GPU backend arrays when available.
+    sail_force = xp.zeros((2, x.shape[1]))
+    keel = xp.zeros((2, x.shape[1]))
+    separation = xp.zeros((x.shape[1],))
     for i in range(x.shape[1]):
         # use the gust-modified wind for force calculations
         current_wind = environment[TRUE_WIND] if environment[TRUE_WIND] is not None else wind
         apparent_wind = calculate_apparent_wind(x[YAW, i], x[VEL_X, i], x[VEL_Y, i], current_wind, x[ROLL, i])
         force = calculate_sail_force(x[ROLL, i], apparent_wind, np.sign(apparent_wind.angle)*sail[i])
-        sail_force[:, i] = [force.x, force.y]
+        # write into device arrays (or numpy arrays if cupy unavailable)
+        sail_force[0, i] = force.x
+        sail_force[1, i] = force.y
         speed = np.sqrt(x[VEL_X, i]**2+ x[VEL_Y, i]**2)
         lateral_force, lateral_separation     = calculate_lateral_force(x[VEL_X, i], x[VEL_Y, i], x[YAW, i], speed)
-        keel[:, i] = [lateral_force.x, lateral_force.y]
-        
+        keel[0, i] = lateral_force.x
+        keel[1, i] = lateral_force.y
         separation[i] = lateral_separation
+
+    # Convert device arrays back to NumPy for downstream code that expects CPU arrays
+    if HAS_CUPY:
+        try:
+            sail_force = to_cpu(sail_force)
+            keel = to_cpu(keel)
+            separation = to_cpu(separation)
+        except Exception:
+            pass
         
-    return x, t, separation, keel, sail_force, sail, r
+    return x, t, separation, keel, sail_force, sail, r, obstacle_positions
 
 class simple_integrator(object):
-    
     def __init__(self, deq):
-        
         self.t = 0
         self.deq = deq
         self.max_sample_time = .01
-        pass
+
+    def set_initial_value(self, x0, t0):
+        self.y = x0
+        self.t = t0
+
+    def integrate(self, end_time):
+        while end_time - self.t > 1.1 * self.max_sample_time:
+            self.integrate(self.t + self.max_sample_time)
+        self.y += self.deq(self.t, self.y) * (end_time - self.t)
+        self.t = end_time
     
     def set_initial_value(self, x0, t0):
         
@@ -488,7 +694,8 @@ def plot_arrows(x, y, directions, fig=None, ax=None, color=None):
     if fig is None:
         fig = plt.figure()
     if ax is None:
-        ax = fig.add_subplot(N_subplot, 1, n_subplot)
+        # default to a single axes if none provided
+        ax = fig.add_subplot(1, 1, 1)
     if color is None:
         color = 'k'
     
