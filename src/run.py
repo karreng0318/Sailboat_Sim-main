@@ -79,15 +79,50 @@ def scenario_1(save=False):
     n_states = 12
     if actor_dynamics:
         n_states = 14
-    #def set_environment():
-    ## environment
-    #wind = TrueWind(0, 3, 3, pi/2)
-    wind = TrueWind(0, 5, 5, pi/2)
-    #wind = TrueWind(0, 2, 2, pi/2) 
-    #wind = TrueWind(0, 0, 0, pi/2) 
+    
+    # Read wind and wave from YAML config
+    try:
+        wind_strength_cfg = param_dict['simulator']['initial'].get('wind_strength', 5.0)
+        wind_direction_cfg = param_dict['simulator']['initial'].get('wind_direction', 90.0)
+        # Convert wind direction from degrees to radians
+        wind_direction_rad = wind_direction_cfg * pi / 180.0
+        # Create wind vector: compute x, y from strength and direction
+        wind_x = wind_strength_cfg * np.cos(wind_direction_rad)
+        wind_y = wind_strength_cfg * np.sin(wind_direction_rad)
+        wind = TrueWind(wind_x, wind_y, wind_strength_cfg, wind_direction_rad)
+    except Exception:
+        # Fallback if YAML not available
+        wind = TrueWind(0, 5, 5, pi/2)
+    
+    # Set up environment
     environment[SAIL_ANGLE] = 0. /180 * pi
     environment[RUDDER_ANGLE] = 0
-    environment[WAVE] = Wave(0.01, 0, 0)
+    
+    # Read wave from YAML config
+    try:
+        wave_direction_cfg = param_dict['simulator']['initial'].get('wave_direction', 0.0)
+        wave_length_cfg = param_dict['simulator']['initial'].get('wave_length', 2.0)
+        wave_amplitude_cfg = param_dict['simulator']['initial'].get('wave_amplitude', 0.0)
+        environment[WAVE] = Wave(wave_length_cfg, wave_direction_cfg, wave_amplitude_cfg)
+    except Exception:
+        environment[WAVE] = Wave(0.01, 0, 0)
+    
+    # Read water current from YAML config
+    try:
+        water_current_speed_cfg = param_dict['simulator']['initial'].get('water_current_speed', 0.0)
+        water_current_direction_cfg = param_dict['simulator']['initial'].get('water_current_direction', 0.0)
+        # Convert water current direction from degrees to radians
+        water_current_direction_rad = water_current_direction_cfg * pi / 180.0
+        # Create water current vector: compute x, y from speed and direction
+        water_current_x = water_current_speed_cfg * np.cos(water_current_direction_rad)
+        water_current_y = water_current_speed_cfg * np.sin(water_current_direction_rad)
+        water_current = namedtuple('WaterCurrent', 'x, y, speed, direction')(
+            water_current_x, water_current_y, water_current_speed_cfg, water_current_direction_rad)
+        environment[WATER_CURRENT] = water_current
+    except Exception:
+        # Fallback: no current
+        water_current = namedtuple('WaterCurrent', 'x, y, speed, direction')(0, 0, 0.0, 0.0)
+        environment[WATER_CURRENT] = water_current
     # create an MPC tracker instance (use MPCConfig for clarity)
     # whether to also run the older mpc_path_planner (Opti-based). Disable by default to avoid solver noise.
     USE_OLD_MPC = False
@@ -188,7 +223,8 @@ def scenario_1(save=False):
     environment[TRUE_WIND] = wind
     
     # simulation params
-    t_end = 200.0
+    t_end = 1000.0
+    print("Wind:Direction", wind.direction)
     #t_end = 57.
     sampletime = .1
     sail_sampletime = 0.5
@@ -261,13 +297,13 @@ def scenario_1(save=False):
             writer.writerow([t[i], x[POS_X, i], x[POS_Y, i], x[YAW, i], r[i], sail[i]])
 
 
-    plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=sail_force, keel_force=keel, separation=separation, wind=wind, append=append,obstacle_positions = obstacle_pos,global_trajectory=global_traj)
+    plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=sail_force, keel_force=keel, separation=separation, wind=wind, append=append,obstacle_positions = obstacle_pos,global_trajectory=global_traj, water_current=environment[WATER_CURRENT])
 
 
     
     
 
-def plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=None, keel_force=None, separation=None, wind=None, append="",obstacle_positions= None,global_trajectory=None):
+def plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=None, keel_force=None, separation=None, wind=None, append="",obstacle_positions= None,global_trajectory=None, water_current=None):
     # plots
     if save:
         os.makedirs('figs', exist_ok=True)    
@@ -288,9 +324,30 @@ def plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=None, keel_forc
     fig_traj, ax_traj = plot_series(x[POS_X, :], x[POS_Y, :], xlabel='$x_g$ / m', ylabel='$y_g$ / m')
     plot_arrows(x[POS_X, :], x[POS_Y, :], x[YAW, :], fig=fig_traj, ax=ax_traj, color='red')
     ax_traj.plot(x[POS_X, 0], x[POS_Y, 0], 'xb', markersize=10)
-    ax_traj.arrow(0, -25, wind.x, wind.y, head_width=1.5, head_length=30, width=1, fc='green', ec='green')
-    
-    ax_traj.legend(['route', 'start', 'wind'])
+    # draw wind vector: prefer (strength, direction) if present, otherwise use x/y components
+
+    dx = wind.strength * np.cos(wind.direction)
+    dy = wind.strength * np.sin(wind.direction)
+    print(wind.direction)
+        
+
+    # scale arrow head relative to wind magnitude for visibility
+    mag = float(np.hypot(dx, dy))
+    head_length = 4 * mag if 0.2 * mag > 0.8 else 0.8
+    head_width = 2 * mag if 0.05 * mag > 0.4 else 0.4
+
+
+    ax_traj.arrow(0,50, 10*dx, 10*dy, width = 2, head_width=head_width, head_length=head_length, length_includes_head=True, fc='green', ec='green')
+
+    if water_current is not None and water_current.speed > 0:
+        current_dir_rad = water_current.direction
+        # Water current direction is where it flows TO (not meteorological convention like wind)
+        current_dx = 5 * np.cos(current_dir_rad)
+        current_dy = 5 * np.sin(current_dir_rad)
+        ax_traj.arrow(0, 20, 10*current_dx, 10*current_dy, width = 2, head_width=15, head_length=10, length_includes_head=True, fc='cyan', ec='cyan')
+        ax_traj.legend(['route', 'start', 'wind', 'current'])
+    else:
+        ax_traj.legend(['route', 'start', 'wind'])
     x_traj = np.zeros(len(global_trajectory))
     y_traj = np.zeros(len(global_trajectory))
     for i in range(len(global_trajectory)):
@@ -298,7 +355,7 @@ def plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=None, keel_forc
         y_traj[i] = global_trajectory[i][1]
 
         
-    print(x_traj, y_traj)
+    #print(x_traj, y_traj)
     ax_traj.plot(x_traj, y_traj, 'g--', label='Global Trajectory')
     color = None
     if obstacle_positions is not None:
@@ -524,7 +581,7 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
         else:
             next_wp = idx
         #next_wp = (int(i)) % len_wp
-        print('next wp', idx, wp, dist)
+        #print('next wp', idx, wp, dist)
         dx = float(trajectory[next_wp][0]) - float(x[POS_X, i])
         dy = float(trajectory[next_wp][1]) - float(x[POS_Y, i])
         ref_head_glob = math.atan2(dy, dx)
@@ -559,7 +616,7 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
         traj_np = np.array(global_traj) if not isinstance(global_traj, np.ndarray) else global_traj
         
         
-        print("Rudder Control - MPC", rudder_cmd, " Heading Control - PI", PI_controller)
+        #print("Rudder Control - MPC", rudder_cmd, " Heading Control - PI", PI_controller)
         # use the (possibly gust-perturbed) true wind from the environment
         current_wind = environment[TRUE_WIND] if environment[TRUE_WIND] is not None else wind
         apparent_wind = calculate_apparent_wind(x[YAW, i], x[VEL_X, i], x[VEL_Y, i], current_wind, x[ROLL, i])
@@ -578,7 +635,7 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
 
         if i % int(sail_sampletime / sampletime) == 0:
             direct_sail = sail_angle(apparent_wind.angle, apparent_wind.speed, SAIL_STRETCHING)
-            print(" Sail Command:", sail_cmd*180/pi, " Sail Angle Direct:", direct_sail*180/pi)
+            #print(" Sail Command:", sail_cmd*180/pi, " Sail Angle Direct:", direct_sail*180/pi)
         else:
             direct_sail = environment[SAIL_ANGLE]
             direct_sail = sail_angle(apparent_wind.angle, apparent_wind.speed, SAIL_STRETCHING)
@@ -630,7 +687,7 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
                 if t[i+1]%150 ==0:
                     pos = obs.get_pos()
                     obs.random_reset( (pos[0] - 15,pos[0] + 15),(pos[1] - 10,pos[1] + 10), 10)
-    print('computation time', perf_counter()-t1)
+    #'computation time', perf_counter()-t1)
     # forces (post-processing). Use GPU backend arrays when available.
     sail_force = xp.zeros((2, x.shape[1]))
     keel = xp.zeros((2, x.shape[1]))

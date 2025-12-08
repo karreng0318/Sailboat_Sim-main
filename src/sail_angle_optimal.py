@@ -59,8 +59,8 @@ def sail_angle_optimal(apparent_wind, vel_x, vel_y, roll):
     sol = solver(x0=x0, lbx=lbx, ubx=ubx, lbg=lbg, ubg=ubg)
     s_opt = float(sol['x'])
     min_value = float(sol['f'])
-    print(f"Optimal s: {s_opt:.4f}")
-    print(f"Minimum objective value: {min_value:.4f}")
+    #print(f"Optimal s: {s_opt:.4f}")
+    #print(f"Minimum objective value: {min_value:.4f}")
 
     if abs(s_opt) >= np.pi:
         s_opt = abs(s_opt + np.pi) % (2 * np.pi) - np.pi

@@ -81,7 +81,7 @@ simulator: {
         longitude:   -64.951150, # [deg]
 
         wind_strength:   10.0,  # [m/s] 5.0 m/s ~= 4-5 bft
-        wind_direction:  0.0, # [deg] wind from north-north-east
+        wind_direction:  70.0, # [deg] 
 
         wave_direction: 220.0,  # [deg] unused, keep for the future
         wave_length:      2.0,  # [m]   unused
@@ -92,7 +92,7 @@ simulator: {
             gamma: 3.3,        # JONSWAP peak enhancement factor
             num_components: 256,
             seed: 0
-    },
+        },
 
         # Gust model (Ornstein-Uhlenbeck) parameters
          gusts: {
@@ -105,5 +105,8 @@ simulator: {
 
         sail_angle:   1,      # [rad]
         rudder_angle: 1,      # [rad]
+
+        water_current_speed:     0.5,  # [m/s]
+        water_current_direction: 45.0   # [deg]
     }
 }

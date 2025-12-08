@@ -54,7 +54,7 @@ except Exception:
 class LinearMPCConfig:
     horizon: int = 10
     dt: float = 0.1
-    Q_pos: float = 220.0  # position weight
+    Q_pos: float = 150.0  # position weight
     Q_yaw: float = 1000
     Q_vel: float = 1000
     Q_act: float = 1000

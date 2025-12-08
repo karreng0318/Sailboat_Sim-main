@@ -180,7 +180,7 @@ def initial_state():
 ###################################################################################################
 # Environment index description
 # Keep a slot for obstacles so other modules can store moving/static obstacles
-SAIL_ANGLE, RUDDER_ANGLE, TRUE_WIND, WAVE, OBSTACLES = range(5)
+SAIL_ANGLE, RUDDER_ANGLE, TRUE_WIND, WAVE, OBSTACLES, WATER_CURRENT = range(6)
 
 
 ###################################################################################################
@@ -536,13 +536,18 @@ def solve(time, boat):
     
     wave         = environment[WAVE]
     true_wind    = environment[TRUE_WIND]
+    water_current = environment[WATER_CURRENT]
+    
+    # Water current relative velocity (boat velocity relative to water)
+    vel_x_rel = vel_x - water_current.x
+    vel_y_rel = vel_y - water_current.y
     
     # For force calulations needed values
-    speed             = sqrt(vel_x**2 + vel_y**2)# + vel_z**2)
+    speed             = sqrt(vel_x_rel**2 + vel_y_rel**2)# + vel_z**2)
     wave_influence    = calculate_wave_influence(pos_x, pos_y, yaw, wave, time)
 
     #print(wave_influence)
-    apparent_wind     = calculate_apparent_wind(yaw, vel_x, vel_y, true_wind, roll)
+    apparent_wind     = calculate_apparent_wind(yaw, vel_x_rel, vel_y_rel, true_wind, roll)
 
     # sail angle is determined from rope length and wind direction
     true_sail_angle = np.sign(apparent_wind.angle) * abs(sail_angle)
@@ -551,10 +556,10 @@ def solve(time, boat):
     damping           = calculate_damping(vel_x, vel_y, vel_z, roll_rate, pitch_rate, yaw_rate)
     hydrostatic_force, x_hs, y_hs = calculate_hydrostatic_force(pos_z, roll, pitch, wave_influence)
     
-    wave_impedance    = calculate_wave_impedance(vel_x, speed)
+    wave_impedance    = calculate_wave_impedance(vel_x_rel, speed)
     #print(f"Wave impedance: {wave_impedance}")
     rudder_force      = calculate_rudder_force(speed, rudder_angle)
-    lateral_force, lateral_separation     = calculate_lateral_force(vel_x, vel_y, roll, speed)
+    lateral_force, lateral_separation     = calculate_lateral_force(vel_x_rel, vel_y_rel, roll, speed)
     #lateral_separation = 0
     sail_force        = calculate_sail_force(roll, apparent_wind, true_sail_angle)
 
@@ -639,6 +644,8 @@ INITIAL_SAIL_ANGLE     = param_dict['simulator']['initial']['sail_angle']
 INITIAL_RUDDER_ANGLE   = param_dict['simulator']['initial']['rudder_angle']
     
 state       = initial_state()
+INITIAL_WATER_CURRENT_SPEED = param_dict['simulator']['initial'].get('water_current_speed', 0.0)
+INITIAL_WATER_CURRENT_DIRECTION = param_dict['simulator']['initial'].get('water_current_direction', 0.0)
 environment = [INITIAL_SAIL_ANGLE,
                INITIAL_RUDDER_ANGLE,
                TrueWind(INITIAL_WIND_STRENGTH * cos(radians(INITIAL_WIND_DIRECTION)),
@@ -649,7 +656,13 @@ environment = [INITIAL_SAIL_ANGLE,
                 length=INITIAL_WAVE_LENGTH,
                 amplitude=INITIAL_WAVE_AMPLITUDE),
             # obstacles: list of Obstacle_Object instances or SimpleObstacle entries
-            []]
+            [],
+            # water current (x, y, speed, direction)
+            namedtuple('WaterCurrent', 'x, y, speed, direction')(
+                INITIAL_WATER_CURRENT_SPEED * cos(radians(INITIAL_WATER_CURRENT_DIRECTION)),
+                INITIAL_WATER_CURRENT_SPEED * sin(radians(INITIAL_WATER_CURRENT_DIRECTION)),
+                INITIAL_WATER_CURRENT_SPEED,
+                INITIAL_WATER_CURRENT_DIRECTION)]
 
 
 ###################################################################################################
