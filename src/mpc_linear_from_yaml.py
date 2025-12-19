@@ -1,11 +1,8 @@
 """
 Simple linear MPC built from physical parameters in sim_params_config.yaml.
 This module derives a discrete-time linear model A_d, B_d from the simulation
-parameters (imported from `simulation.py`) and implements a finite-horizon LQR
-controller (Riccati recursion) to produce a control action (rudder, sail).
-
-The implementation is intentionally lightweight (no external QP solver) and
-serves as a fast baseline MPC suitable for real-time testing.
+parameters (imported from `simulation.py`) and implements a finite-horizon MPC
+controller using CasADi Opti stack to produce a control action (rudder, sail).
 
 State used (n=8): [px, py, yaw, vx, vy, yaw_rate, rudder_angle, sail_angle]
 Control (m=2): desired rudder_cmd, desired sail_cmd (actuator first-order dynamics
@@ -17,12 +14,15 @@ Author: GitHub Copilot (agent)
 from dataclasses import dataclass
 import numpy as np
 import math
+
+from simulation import TRUE_WIND
 try:
-    import osqp
-    from scipy import sparse
-    OSQP_AVAILABLE = True
-except Exception:
-    OSQP_AVAILABLE = False
+    import casadi as ca
+    CASADI_AVAILABLE = True
+except ImportError:
+    CASADI_AVAILABLE = False
+    print("Warning: CasADi not available. MPC will use fallback LQR method.")
+
 
 # Import physical parameters from simulation.py
 try:
@@ -52,13 +52,15 @@ except Exception:
 
 @dataclass
 class LinearMPCConfig:
-    horizon: int = 10
+    horizon: int = 50
     dt: float = 0.1
-    Q_pos: float = 150.0  # position weight
+    Q_pos: float = 20.0  # position weight
     Q_yaw: float = 1000
     Q_vel: float = 1000
     Q_act: float = 1000
     R_control: float = 1000
+    W_no_go_zone: float = 50.0  # Weight for no-go zone penalty
+    no_go_zone_angle: float = math.pi*10 / 180 # ±10 degrees no-go zone around wind direction
     rudder_limit: float = math.pi/3
     sail_limit: float = math.pi
 
@@ -68,8 +70,12 @@ class LinearMPCFromYAML:
         self.cfg = cfg if cfg is not None else LinearMPCConfig()
         # Build linear model A_d, B_d from YAML/physics
         self.A_d, self.B_d = self._build_discrete_model(self.cfg.dt)
-        # Preallocate solver handle if OSQP available
-        self.osqp_solver = None
+        # Build CasADi Opti solver
+        self.opti = None
+        self.opti_vars = None
+        self.wind_direction = 0.0  # Store current wind direction
+        if CASADI_AVAILABLE:
+            self._build_casadi_solver()
 
     def _build_discrete_model(self, dt: float):
         # state: [px, py, yaw, vx, vy, yaw_rate, rudder_angle, sail_angle]
@@ -163,16 +169,101 @@ class LinearMPCFromYAML:
         Q[7, 7] = self.cfg.Q_act
         R = np.eye(m) * self.cfg.R_control
         return Q, R
+    
+    def _build_casadi_solver(self):
+        """Build CasADi Opti stack solver for MPC"""
+        if not CASADI_AVAILABLE:
+            return
+        
+        N = self.cfg.horizon
+        n = self.A_d.shape[0]
+        m = self.B_d.shape[1]
+        
+        # Create optimization problem
+        opti = ca.Opti()
+        
+        # Decision variables
+        X = opti.variable(n, N+1)  # State trajectory
+        U = opti.variable(m, N)    # Control trajectory
+        
+        # Parameters (will be set at each solve)
+        X0 = opti.parameter(n, 1)      # Initial state
+        Xref = opti.parameter(n, N)    # Reference trajectory
+        wind_dir = opti.parameter()    # Wind direction parameter
+        
+        # Cost function
+        Q, R = self._build_costs()
+        cost = 0
+        for k in range(N):
+            # State tracking cost
+            state_error = X[:, k+1] - Xref[:, k]
+            cost += ca.mtimes([state_error.T, Q, state_error])
+            # Control effort cost
+            cost += ca.mtimes([U[:, k].T, R, U[:, k]])
+            
+            # No-go zone cost: penalize heading into the wind
+            # Compute angle difference between boat yaw and wind direction
+            yaw = X[2, k+1]  # Boat heading at step k+1
+            angle_diff = ca.fmod(yaw - wind_dir + ca.pi, 2*ca.pi) - ca.pi  # Normalize to [-pi, pi]
+            
+            # Gaussian-like penalty that peaks when heading directly into wind
+            # and decays outside the no-go zone
+            no_go_angle = self.cfg.no_go_zone_angle
+            
+            # Use smooth cost function: exponential penalty when within no-go zone
+            penalty = ca.exp(-((ca.fabs(angle_diff) )**2) / (2 * no_go_angle**2))
+            #cost += self.cfg.W_no_go_zone * penalty
+            penalty = ca.exp(-((ca.fabs(angle_diff) - np.pi)**2) / (2 * no_go_angle**2))
+            cost += self.cfg.W_no_go_zone * penalty
+        
+        opti.minimize(cost) 
+        
+        # Dynamics constraints
+        opti.subject_to(X[:, 0] == X0)
+        A_ca = ca.DM(self.A_d)
+        B_ca = ca.DM(self.B_d)
+        for k in range(N):
+            opti.subject_to(X[:, k+1] == ca.mtimes(A_ca, X[:, k]) + ca.mtimes(B_ca, U[:, k]))
+        
+        # Control constraints
+        for k in range(N):
+            opti.subject_to(opti.bounded(-self.cfg.rudder_limit, U[0, k], self.cfg.rudder_limit))
+            opti.subject_to(opti.bounded(-self.cfg.sail_limit, U[1, k], self.cfg.sail_limit))
+        
+        # Solver options
+        opts = {
+            'ipopt.print_level': 0,
+            'print_time': 0,
+            'ipopt.max_iter': 100,
+            'ipopt.tol': 1e-4,
+            'ipopt.acceptable_tol': 1e-3
+        }
+        opti.solver('ipopt', opts)
+        
+        # Store for later use
+        self.opti = opti
+        self.opti_vars = {'X': X, 'U': U, 'X0': X0, 'Xref': Xref, 'wind_dir': wind_dir}
 
     def solve(self, global_traj, next_wp_idx, environment, cur_time, use_warm_start=True, current_state=None):
         """
-        Compute first control action using finite-horizon LQR (Riccati) with model A_d, B_d.
-        Returns (rudder_cmd, sail_cmd, success)
+        Compute first control action using CasADi MPC solver with model A_d, B_d.
+        Returns (rudder_cmd, sail_cmd, success, yaw)
         """
         N = self.cfg.horizon
         dt = self.cfg.dt
         n = self.A_d.shape[0]
         m = self.B_d.shape[1]
+        
+        # Extract wind direction from environment
+        try:
+            if environment[TRUE_WIND] is not None:
+                wind = environment[TRUE_WIND]
+                # Wind direction is where wind comes FROM (meteorological convention)
+                self.wind_direction = wind.direction
+            else:
+                self.wind_direction = 0.0
+        except:
+            self.wind_direction = 0.0
 
         # Prepare reference trajectory (positions) for horizon
         traj = np.array(global_traj)
@@ -196,78 +287,33 @@ class LinearMPCFromYAML:
             x0[5] = x0_full[11] # yaw_rate
             x0[6] = x0_full[12] # rudder_angle
             x0[7] = x0_full[13] # sail_angle
+
         else:
             x0 = np.zeros(n)
-
-        Q, R = self._build_costs()
-
-        # If OSQP is available, formulate the QP and solve; otherwise fallback to LQR
-        if OSQP_AVAILABLE:
-            # Build prediction matrices: Sx and Su such that X = Sx x0 + Su U
-            # X stacked contains x_1..x_N (n*N)
-            A = self.A_d
-            B = self.B_d
-            n = A.shape[0]
-            m = B.shape[1]
-
-            Sx = np.zeros((n * N, n))
-            Su = np.zeros((n * N, m * N))
-            for k in range(1, N + 1):
-                A_k = np.linalg.matrix_power(A, k)
-                Sx[(k - 1) * n:k * n, :] = A_k
-                for j in range(k):
-                    A_k_j = np.linalg.matrix_power(A, k - 1 - j)
-                    Su[(k - 1) * n:k * n, j * m:(j + 1) * m] = A_k_j @ B
-
-            # Build Qbar and Rbar
-            Qbar = sparse.kron(sparse.eye(N), sparse.csc_matrix(Q))
-            Rbar = sparse.kron(sparse.eye(N), sparse.csc_matrix(R))
-
-            # Flatten reference xr into Xref (n*N)
-            Xref = xr.flatten('F')  # column-major stacking
-
-            # Quadratic cost: 0.5 U'HU + q'U
-            # H = Su' Qbar Su + Rbar
-            Su_sparse = sparse.csc_matrix(Su)
-            H = Su_sparse.T.dot(Qbar.dot(Su_sparse)) + Rbar
-            # linear term: q = Su' Qbar (Sx x0 - Xref)
-            x0_stack = Sx.dot(x0)
-            q = Su_sparse.T.dot(Qbar.dot(x0_stack - Xref))
-
-            # Constraints: simple box constraints on U
-            umin = np.kron(np.ones(N), np.array([-self.cfg.rudder_limit, -self.cfg.sail_limit]))
-            umax = np.kron(np.ones(N), np.array([self.cfg.rudder_limit, self.cfg.sail_limit]))
-
-            # OSQP requires H to be csc and symmetric
-            P = (H + H.T) * 0.5
-            q = q
-
-            # Build OSQP problem
-            if self.osqp_solver is None:
-                prob = osqp.OSQP()
-                prob.setup(P=P, q=q, A=sparse.eye(m * N, format='csc'), l=umin, u=umax, verbose=False)
-                self.osqp_solver = prob
-            else:
-                # update q only (x0 changed)
-                try:
-                    self.osqp_solver.update(q=q)
-                except Exception:
-                    # recreate solver if update fails
-                    prob = osqp.OSQP()
-                    prob.setup(P=P, q=q, A=sparse.eye(m * N, format='csc'), l=umin, u=umax, verbose=False)
-                    self.osqp_solver = prob
-
-            res = self.osqp_solver.solve()
-            if res.info.status_val != osqp.constant('OSQP_SOLVED'):
-                # fallback to LQR if OSQP failed
+        # Use CasADi MPC solver if available
+        if CASADI_AVAILABLE and self.opti is not None:
+            try:
+                # Set parameter values
+                self.opti.set_value(self.opti_vars['X0'], x0.reshape(-1, 1))
+                self.opti.set_value(self.opti_vars['Xref'], xr)
+                self.opti.set_value(self.opti_vars['wind_dir'], self.wind_direction)
+                
+                # Solve
+                sol = self.opti.solve()
+                
+                # Extract first control action
+                U_opt = sol.value(self.opti_vars['U'])
+                rudder_cmd = float(U_opt[0, 0])
+                sail_cmd = float(U_opt[1, 0])
+                
+                return rudder_cmd, sail_cmd, True, x0[2]
+                
+            except Exception as e:
+                # If solver fails, fallback to LQR
+                print(f"CasADi MPC solver failed: {e}, falling back to LQR")
                 return self._fallback_lqr(global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state)
-
-            U_opt = np.array(res.x).reshape(m, N, order='F')
-            rudder_cmd = float(U_opt[0, 0])
-            sail_cmd = float(U_opt[1, 0])
-            return rudder_cmd, sail_cmd, True
         else:
-            # OSQP not available: fallback to original finite-horizon LQR
+            # CasADi not available: fallback to finite-horizon LQR
             return self._fallback_lqr(global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state)
 
     def _fallback_lqr(self, global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state):
@@ -321,7 +367,7 @@ class LinearMPCFromYAML:
             u_seq[:, k] = u
             x = self.A_d @ x + self.B_d @ u
 
-        return float(u_seq[0, 0]), float(u_seq[1, 0]), True
+        return float(u_seq[0, 0]), float(u_seq[1, 0]), True , x0[2]  # also return yaw for logging
 
 
 # Quick smoke test when run as script

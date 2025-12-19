@@ -31,13 +31,13 @@ DT_PLAN = 0.5  # Time step for path planner (seconds)
 PLAN_HORIZON = int(N_PLAN / DT_PLAN)  # Number of steps
 
 # Weights for nonlinear MPC path planner
-W_POS = 50.0           # Global trajectory tracking
+W_POS = 100.0           # Global trajectory tracking
 W_YAW = 100.0          # Heading alignment
 W_HEADING_REF = 100.0  # Follow heading reference
 W_ROLL = 50.0          # Roll stability penalty
-W_CONTROL = 10.0       # Control effort penalty
+W_CONTROL = 100.0       # Control effort penalty
 W_OBSTACLE = 1000.0    # Obstacle avoidance
-
+W_NO_GO_ZONE = 500.0  # No-go zone penalty
 # State indices for 14-state model
 POS_X, POS_Y, POS_Z = 0, 1, 2
 ROLL, PITCH, YAW = 3, 4, 5
@@ -50,9 +50,9 @@ RUDDER_ANGLE, SAIL_ANGLE = 12, 13
 # LINEAR MPC CONTROLLER CONFIGURATION
 # ============================================================================
 linear_mpc_config = LinearMPCConfig(
-    horizon=10,
+    horizon=50,
     dt=0.1,
-    Q_pos=150.0,
+    Q_pos=50.0,
     Q_yaw=1000.0,
     Q_vel=1000.0,
     Q_act=1000.0,
@@ -81,7 +81,7 @@ class NonlinearMPCPathPlanner:
         self.solver = None
         self._build_mpc_solver()
     
-    def _build_mpc_solver(self):
+    def _build_mpc_solver(self, environment=None):
         """Build the CasADi Opti MPC solver."""
         opti = ca.Opti()
         
@@ -98,7 +98,6 @@ class NonlinearMPCPathPlanner:
         # Build simplified dynamics (wind-aware)
         x = ca.SX.sym('x', 14)
         u = ca.SX.sym('u', 2)  # [rudder_cmd, sail_cmd]
-        
         # State extraction
         px, py, pz = x[POS_X], x[POS_Y], x[POS_Z]
         roll, pitch, yaw = x[ROLL], x[PITCH], x[YAW]
@@ -179,7 +178,6 @@ class NonlinearMPCPathPlanner:
             # Roll stability (soft constraint as penalty)
             roll_k = xk[ROLL]
             cost += W_ROLL * ca.sumsqr(ca.fmax(0.0, ca.fabs(roll_k) - 0.5))
-            
             # Control effort (smoothness)
             cost += W_CONTROL * ca.sumsqr(uk)
             
