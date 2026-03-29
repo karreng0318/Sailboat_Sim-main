@@ -1,0 +1,8 @@
+numpy
+scipy
+pyyaml
+gymnasium
+matplotlib
+casadi
+# Optional (GPU acceleration if available)
+# cupy

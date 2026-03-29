@@ -222,7 +222,7 @@ def scenario_1(save=False):
     environment[TRUE_WIND] = wind
     
     # simulation params
-    t_end = 1100.0
+    t_end = 110.0
     print("Wind:Direction", wind.direction)
     #t_end = 57.
     sampletime = .1
