@@ -14,7 +14,7 @@ This module implements a hierarchical control architecture:
 
 Author: Autonomous Sailboat Control System
 """
-
+## Resatart Efforts
 import casadi as ca
 import numpy as np
 import math
@@ -27,7 +27,7 @@ from mpc_linear_from_yaml import LinearMPCFromYAML, LinearMPCConfig
 # NONLINEAR MPC CONFIGURATION
 # ============================================================================
 N_PLAN = 20  # Prediction horizon for path planner (seconds)
-DT_PLAN = 0.5  # Time step for path planner (seconds)
+DT_PLAN = 1.0 # Time step for path planner (seconds)
 PLAN_HORIZON = int(N_PLAN / DT_PLAN)  # Number of steps
 
 # Weights for nonlinear MPC path planner
