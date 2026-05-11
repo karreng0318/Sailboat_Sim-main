@@ -118,3 +118,39 @@ class JONSWAP:
         direction = float(self.dirs[idx])
         amplitude = float(np.sqrt(np.mean(energy)))
         return {'length': length, 'direction': direction, 'amplitude': amplitude}
+
+
+def apply_linear_wave_surface_displacement(x_column, wave, t_sim, horizontal_scale_m):
+    """Kinematic wave offset for the **linear YAML-LTI** plant (not wave forces).
+
+    If ``wave`` exposes ``surface(x, y, t) -> (eta, grad_x, grad_y)`` (e.g. :class:`JONSWAP`),
+    set heave (state index 2, ``simulation.POS_Z``) to ``eta`` and add
+    ``horizontal_scale_m * (grad_x, grad_y)`` to horizontal position (indices 0, 1).
+
+    The full nonlinear simulation uses force-based wave influence instead.
+
+    ``horizontal_scale_m <= 0`` or a wave object without ``surface`` is a no-op.
+
+    Returns ``True`` if displacement was applied.
+    """
+    if wave is None:
+        return False
+    try:
+        hs = float(horizontal_scale_m)
+    except (TypeError, ValueError):
+        return False
+    if hs <= 0.0:
+        return False
+    surf = getattr(wave, 'surface', None)
+    if surf is None or not callable(surf):
+        return False
+    try:
+        px = float(x_column[0])
+        py = float(x_column[1])
+        eta, gx, gy = surf(px, py, float(t_sim))
+        x_column[2] = float(eta)
+        x_column[0] = px + hs * float(gx)
+        x_column[1] = py + hs * float(gy)
+        return True
+    except Exception:
+        return False

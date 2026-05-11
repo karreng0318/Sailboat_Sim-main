@@ -57,8 +57,10 @@ class LinearMPCConfig:
     Q_pos: float = 20.0  # position weight
     Q_yaw: float = 1000
     Q_vel: float = 1000
-    Q_act: float = 1000
-    R_control: float = 1000
+    # Penalty on rudder/sail *state* vs xr; xr leaves actuators at 0, so large Q_act forces tiny trim.
+    Q_act: float = 0.0
+    # Penalty on control increments; lower → larger rudder/sail commands when tracking matters.
+    R_control: float = 100.0
     W_no_go_zone: float = 50.0  # Weight for no-go zone penalty
     no_go_zone_angle: float = math.pi*10 / 180 # ±10 degrees no-go zone around wind direction
     rudder_limit: float = math.pi/3
@@ -78,81 +80,9 @@ class LinearMPCFromYAML:
             self._build_casadi_solver()
 
     def _build_discrete_model(self, dt: float):
-        # state: [px, py, yaw, vx, vy, yaw_rate, rudder_angle, sail_angle]
-        n = 8
-        m = 2
-        A = np.zeros((n, n))
-        B = np.zeros((n, m))
+        from yaml_lti_sim import build_discrete_linear_sailboat_model
 
-        # Positions integrate velocities (approx)
-        A[0, 3] = 1.0  # px_dot <- vx
-        A[1, 4] = 1.0  # py_dot <- vy
-
-        # yaw integrates yaw_rate
-        A[2, 5] = 1.0
-
-        # Damping on velocities using YAML parameters
-        try:
-            a_vx = -1.0 / float(ALONG_DAMPING)
-        except Exception:
-            a_vx = -0.2
-        try:
-            a_vy = -1.0 / float(TRANSVERSE_DAMPING)
-        except Exception:
-            a_vy = -0.3
-        try:
-            a_yaw = -1.0 / float(YAW_TIMECONSTANT)
-        except Exception:
-            a_yaw = -0.5
-
-        # Continuous A for velocities
-        A[3, 3] = a_vx
-        A[4, 4] = a_vy
-        A[5, 5] = a_yaw
-
-        # Actuator state dynamics: rudder_angle_dot = -1/tau_r * rudder_angle + 1/tau_r * cmd
-        try:
-            tau_r = max(0.05, float(DISTANCE_COG_RUDDER) * 0.2)
-        except Exception:
-            tau_r = 0.5
-        try:
-            tau_s = max(0.05, float(DISTANCE_MAST_SAIL_PRESSURE_POINT) * 0.5)
-        except Exception:
-            tau_s = 1.0
-
-        A[6, 6] = -1.0 / tau_r
-        B[6, 0] = 1.0 / tau_r
-        A[7, 7] = -1.0 / tau_s
-        B[7, 1] = 1.0 / tau_s
-
-        # Input influence on velocities and yaw rate (scale with physical params)
-        try:
-            rudder_coeff = (WATER_DENSITY * RUDDER_BLADE_AREA * float(RUDDER_STRETCHING))
-            b_rudder_vy = -0.5 * rudder_coeff / float(MASS)
-            b_rudder_yaw = -0.5 * rudder_coeff * float(DISTANCE_COG_RUDDER) / float(MOI_Z)
-        except Exception:
-            b_rudder_vy = -0.8
-            b_rudder_yaw = -1.2
-
-        try:
-            sail_coeff = (AIR_DENSITY * SAIL_AREA * float(SAIL_STRETCHING))
-            b_sail_vx = 0.5 * sail_coeff / float(MASS)
-            b_sail_yaw = 0.5 * sail_coeff * float(DISTANCE_COG_SAIL_PRESSURE_POINT) / float(MOI_Z)
-        except Exception:
-            b_sail_vx = 0.6
-            b_sail_yaw = 0.2
-
-        # In continuous-time B
-        B[3, 1] = b_sail_vx  # sail -> vx
-        B[4, 0] = b_rudder_vy  # rudder -> vy
-        B[5, 0] = b_rudder_yaw
-        B[5, 1] = b_sail_yaw
-
-        # Discretize with simple forward Euler: A_d = I + dt*A, B_d = dt*B
-        I = np.eye(n)
-        A_d = I + dt * A
-        B_d = dt * B
-        return A_d, B_d
+        return build_discrete_linear_sailboat_model(dt)
 
     def _build_costs(self):
         n = self.A_d.shape[0]
@@ -201,20 +131,23 @@ class LinearMPCFromYAML:
             # Control effort cost
             cost += ca.mtimes([U[:, k].T, R, U[:, k]])
             
-            # No-go zone cost: penalize heading into the wind
-            # Compute angle difference between boat yaw and wind direction
-            yaw = X[2, k+1]  # Boat heading at step k+1
-            angle_diff = ca.fmod(yaw - wind_dir + ca.pi, 2*ca.pi) - ca.pi  # Normalize to [-pi, pi]
-            
-            # Gaussian-like penalty that peaks when heading directly into wind
-            # and decays outside the no-go zone
-            no_go_angle = self.cfg.no_go_zone_angle
-            
-            # Use smooth cost function: exponential penalty when within no-go zone
-            penalty = ca.exp(-((ca.fabs(angle_diff) )**2) / (2 * no_go_angle**2))
-            #cost += self.cfg.W_no_go_zone * penalty
-            penalty = ca.exp(-((ca.fabs(angle_diff) - np.pi)**2) / (2 * no_go_angle**2))
-            cost += self.cfg.W_no_go_zone * penalty
+            # No-go zone cost: discourage sailing directly upwind.
+            #
+            # Convention here matches the rest of this repo's scenario setup:
+            # - `wind_dir` is the *direction the wind vector points to* in global frame.
+            # - Sailing "into the wind" means yaw aligns with (-wind), i.e. `wind_dir + pi`.
+            #
+            # Soft penalty: activates inside +/- `no_go_zone_angle` around upwind
+            # using a smooth hinge on cos(). This is 0 outside the zone and grows
+            # as heading approaches dead-upwind.
+            yaw = X[2, k+1]  # predicted heading
+            upwind = wind_dir + ca.pi
+            # wrap to [-pi, pi] without relying on fmod's sign quirks
+            angle_diff = ca.atan2(ca.sin(yaw - upwind), ca.cos(yaw - upwind))
+            no_go_angle = float(self.cfg.no_go_zone_angle)
+            # cos(|d|) > cos(no_go)  <=>  |d| < no_go
+            excess = ca.fmax(0.0, ca.cos(angle_diff) - math.cos(no_go_angle))
+            cost += float(self.cfg.W_no_go_zone) * excess * excess
         
         opti.minimize(cost) 
         
@@ -244,9 +177,13 @@ class LinearMPCFromYAML:
         self.opti = opti
         self.opti_vars = {'X': X, 'U': U, 'X0': X0, 'Xref': Xref, 'wind_dir': wind_dir}
 
-    def solve(self, global_traj, next_wp_idx, environment, cur_time, use_warm_start=True, current_state=None):
+    def solve(self, global_traj, ref_start_idx, environment, cur_time, use_warm_start=True, current_state=None):
         """
         Compute first control action using CasADi MPC solver with model A_d, B_d.
+
+        ``ref_start_idx`` is the waypoint index for horizon step ``k=0``; step ``k`` tracks
+        ``global_traj[(ref_start_idx + k) % len]`` (a consecutive index series along the polyline).
+
         Returns (rudder_cmd, sail_cmd, success, yaw)
         """
         N = self.cfg.horizon
@@ -270,7 +207,7 @@ class LinearMPCFromYAML:
         # Build reference state sequence xr: for each k, xr = [px, py, yaw_ref, 0,0,0, 0,0]
         xr = np.zeros((n, N))
         for k in range(N):
-            idx = (next_wp_idx + k) % len(traj)
+            idx = (int(ref_start_idx) + k) % len(traj)
             xr[0, k] = traj[idx, 0]
             xr[1, k] = traj[idx, 1]
             # yaw_ref left as 0 (we could compute heading to waypoint but leave to cost)
@@ -311,12 +248,12 @@ class LinearMPCFromYAML:
             except Exception as e:
                 # If solver fails, fallback to LQR
                 print(f"CasADi MPC solver failed: {e}, falling back to LQR")
-                return self._fallback_lqr(global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state)
+                return self._fallback_lqr(global_traj, ref_start_idx, environment, cur_time, use_warm_start, current_state)
         else:
             # CasADi not available: fallback to finite-horizon LQR
-            return self._fallback_lqr(global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state)
+            return self._fallback_lqr(global_traj, ref_start_idx, environment, cur_time, use_warm_start, current_state)
 
-    def _fallback_lqr(self, global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state):
+    def _fallback_lqr(self, global_traj, ref_start_idx, environment, cur_time, use_warm_start, current_state):
         # Original LQR implementation preserved as fallback
         N = self.cfg.horizon
         n = self.A_d.shape[0]
@@ -325,7 +262,7 @@ class LinearMPCFromYAML:
         traj = np.array(global_traj)
         xr = np.zeros((n, N))
         for k in range(N):
-            idx = (next_wp_idx + k) % len(traj)
+            idx = (int(ref_start_idx) + k) % len(traj)
             xr[0, k] = traj[idx, 0]
             xr[1, k] = traj[idx, 1]
 

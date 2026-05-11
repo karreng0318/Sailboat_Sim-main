@@ -325,7 +325,7 @@ def mpc_solver(pos_x, pos_y, yaw, vel_x, vel_y, roll, pitch, vel_z,
     # Track the waypoint using linear MPC
     rudder_cmd, sail_cmd, success = linear_mpc.solve(
         global_traj=global_traj,
-        next_wp_idx=0,
+        ref_start_idx=0,
         environment=environment,
         cur_time=cur_time,
         use_warm_start=True,

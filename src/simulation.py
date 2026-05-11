@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-''' This module simulates a sailboat with 6 degrees of freedom. '''
+''' This module simulates a sailboat with 6 degrees of freedom.
+
+Rudder and sail **commands** enter through the shared ``environment`` list
+(``RUDDER_ANGLE``, ``SAIL_ANGLE``) and actuator dynamics in ``solve``. For the **full
+nonlinear** outer loop in ``run.py``, heading can use ``heading_controller`` (Riccati) or
+``mrac_heading_controller.MRACHeadingController`` (MRAC). The linear-only driver
+(``run_linear``) does not use those—it uses ``LinearHeadingPID``. The ODE in ``solve`` is
+unchanged.
+'''
 
 
 ###################################################################################################

@@ -57,6 +57,17 @@ environment: {
 
 simulator: {
 
+    # Full nonlinear simulation only (``simulation.solve`` / ``run.py`` scenario_1).
+    # Not used by ``run_linear`` (linear plant uses ``LinearMPCFromYAML`` only).
+    # ``riccati`` = LQR gains (``heading_controller``); ``mrac`` = ``mrac_heading_controller``;
+    # ``smc`` = ``YawSMC`` + ``LinearSailPI``; ref angle from ``SailRefVxMatchWind`` (Vx→wind, e=Vx-wind).
+    heading_control: riccati,
+
+    # Full nonlinear ``run.py`` only: low-pass rudder / sail before the plant —
+    # ``u_filt = alpha * u_prev + (1-alpha) * u_cmd`` (larger => smoother). 0 = off.
+    nonlinear_command_smooth_alpha_rudder: 0.35,
+    nonlinear_command_smooth_alpha_sail: 0.15,
+
     stepper: {
         # time controls
         stepsize:          0.01, # [s]  how far into the future to simulate
@@ -91,7 +102,9 @@ simulator: {
             wind_speed: 5.0,   # [m/s] used to estimate peak frequency
             gamma: 3.3,        # JONSWAP peak enhancement factor
             num_components: 256,
-            seed: 0
+            seed: 0,
+            # YAML-LTI only: kinematic offset from JONSWAP (heave + scale * grad); 0 = off (default)
+            linear_disp_scale: 0,
         },
 
         # Gust model (Ornstein-Uhlenbeck) parameters
@@ -103,6 +116,7 @@ simulator: {
             reset_interval: 20.0  # seconds; if >0, gusts will be reset periodically
          },
 
+        # Initial rudder/sail in ``environment`` (radians). ``run_linear`` uses YAML MPC; these set t=0 trim.
         sail_angle:   1,      # [rad]
         rudder_angle: 1,      # [rad]
 
