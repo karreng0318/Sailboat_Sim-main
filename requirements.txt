@@ -4,5 +4,7 @@ pyyaml
 gymnasium
 matplotlib
 casadi
+stable-baselines3[extra]
+torch
 # Optional (GPU acceleration if available)
 # cupy

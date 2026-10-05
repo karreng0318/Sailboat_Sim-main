@@ -1,0 +1,56 @@
+{
+  "results": [
+    {
+      "label": "follow",
+      "rudder_law": "smc",
+      "path_id": 1,
+      "path_name": "path1_bspline",
+      "wind_deg": -135.0,
+      "lap_progress": 0.5220139218740216,
+      "cte_rms": 11.659140364494688,
+      "mean_ct": 8.236930947336685,
+      "mean_abs_lat": 0.0,
+      "plot": "rl_models_path1_maneuver_wp_smc_v25/smc_cascade_follow/path1_follow_wind_-135.png",
+      "plan_snapshots": null
+    },
+    {
+      "label": "follow",
+      "rudder_law": "smc",
+      "path_id": 1,
+      "path_name": "path1_bspline",
+      "wind_deg": -45.0,
+      "lap_progress": 0.9939691652771246,
+      "cte_rms": 5.893735873355687,
+      "mean_ct": 4.858185354877128,
+      "mean_abs_lat": 0.0,
+      "plot": "rl_models_path1_maneuver_wp_smc_v25/smc_cascade_follow/path1_follow_wind_-45.png",
+      "plan_snapshots": null
+    },
+    {
+      "label": "follow",
+      "rudder_law": "smc",
+      "path_id": 1,
+      "path_name": "path1_bspline",
+      "wind_deg": 0.0,
+      "lap_progress": 1.0000000000000007,
+      "cte_rms": 5.473067186783556,
+      "mean_ct": 4.6830111184654175,
+      "mean_abs_lat": 0.0,
+      "plot": "rl_models_path1_maneuver_wp_smc_v25/smc_cascade_follow/path1_follow_wind_0.png",
+      "plan_snapshots": null
+    },
+    {
+      "label": "follow",
+      "rudder_law": "smc",
+      "path_id": 1,
+      "path_name": "path1_bspline",
+      "wind_deg": 45.0,
+      "lap_progress": 1.0000000000000007,
+      "cte_rms": 5.622880438025822,
+      "mean_ct": 4.919588760017679,
+      "mean_abs_lat": 0.0,
+      "plot": "rl_models_path1_maneuver_wp_smc_v25/smc_cascade_follow/path1_follow_wind_45.png",
+      "plan_snapshots": null
+    }
+  ]
+}

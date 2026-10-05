@@ -15,6 +15,8 @@ from dataclasses import dataclass
 import numpy as np
 import math
 
+CHOOSE_CASADI_MPC = False
+
 from simulation import TRUE_WIND
 try:
     import casadi as ca
@@ -50,19 +52,116 @@ except Exception:
     DISTANCE_MAST_SAIL_PRESSURE_POINT = 0.68
 
 
+def _wrap_pi(angle: float) -> float:
+    return (float(angle) + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _align_angle_near(angle: float, anchor: float) -> float:
+    """
+    Return ``angle`` shifted by ±2π so it stays closest to ``anchor``.
+    This keeps yaw references continuous across the MPC horizon.
+    """
+    return float(anchor) + _wrap_pi(float(angle) - float(anchor))
+
+
+def _polyline_edge_lengths(traj_xy: np.ndarray, closed: bool) -> np.ndarray:
+    traj_xy = np.asarray(traj_xy, dtype=float)
+    n = traj_xy.shape[0]
+    if n < 2:
+        return np.zeros(0, dtype=float)
+    n_seg = n if closed else n - 1
+    lens = np.zeros(n_seg, dtype=float)
+    for si in range(n_seg):
+        sj = (si + 1) % n if closed else si + 1
+        dx = float(traj_xy[sj, 0] - traj_xy[si, 0])
+        dy = float(traj_xy[sj, 1] - traj_xy[si, 1])
+        lens[si] = math.hypot(dx, dy)
+    return lens
+
+
+def _point_at_arc_length(traj_xy: np.ndarray, lens: np.ndarray, s: float, closed: bool):
+    traj_xy = np.asarray(traj_xy, dtype=float)
+    n = traj_xy.shape[0]
+    n_seg = len(lens)
+    perim = float(np.sum(lens))
+    if perim < 1e-9:
+        return float(traj_xy[0, 0]), float(traj_xy[0, 1])
+    cum_starts = np.concatenate([[0.0], np.cumsum(lens[:-1])])
+    if closed:
+        s = float(s) % perim
+    else:
+        s = float(min(max(0.0, s), perim))
+    for si in range(n_seg):
+        seg_start = float(cum_starts[si])
+        seg_end = seg_start + float(lens[si])
+        if s <= seg_end + 1e-9:
+            u = (s - seg_start) / lens[si] if lens[si] > 1e-12 else 0.0
+            u = max(0.0, min(1.0, u))
+            ax, ay = float(traj_xy[si, 0]), float(traj_xy[si, 1])
+            sj = (si + 1) % n if closed else si + 1
+            bx, by = float(traj_xy[sj, 0]), float(traj_xy[sj, 1])
+            return ax + u * (bx - ax), ay + u * (by - ay)
+    sj = n - 1
+    return float(traj_xy[sj, 0]), float(traj_xy[sj, 1])
+
+
+def _tangent_heading_at_arc_length(
+    traj_xy: np.ndarray, lens: np.ndarray, s: float, closed: bool, ds: float = 2.0
+) -> float:
+    x0, y0 = _point_at_arc_length(traj_xy, lens, s, closed)
+    x1, y1 = _point_at_arc_length(traj_xy, lens, s + float(ds), closed)
+    return math.atan2(float(y1) - float(y0), float(x1) - float(x0))
+
+
+def _project_point_on_polyline(traj_xy: np.ndarray, px: float, py: float, closed: bool) -> float:
+    """Return arc length ``s`` of the closest point on ``traj_xy`` to ``(px, py)``."""
+    traj_xy = np.asarray(traj_xy, dtype=float)
+    n = traj_xy.shape[0]
+    lens = _polyline_edge_lengths(traj_xy, closed)
+    if lens.size == 0:
+        return 0.0
+    cum_starts = np.concatenate([[0.0], np.cumsum(lens[:-1])])
+    best_d2 = float("inf")
+    best_s = 0.0
+    n_seg = len(lens)
+    for si in range(n_seg):
+        ax, ay = float(traj_xy[si, 0]), float(traj_xy[si, 1])
+        sj = (si + 1) % n if closed else si + 1
+        bx, by = float(traj_xy[sj, 0]), float(traj_xy[sj, 1])
+        abx, aby = bx - ax, by - ay
+        apx, apy = px - ax, py - ay
+        denom = abx * abx + aby * aby
+        if denom < 1e-18:
+            u = 0.0
+        else:
+            u = max(0.0, min(1.0, (apx * abx + apy * aby) / denom))
+        qx = ax + u * abx
+        qy = ay + u * aby
+        d2 = (px - qx) ** 2 + (py - qy) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_s = float(cum_starts[si] + u * lens[si])
+    return best_s
+
+
 @dataclass
 class LinearMPCConfig:
     horizon: int = 50
     dt: float = 0.1
-    Q_pos: float = 20.0  # position weight
-    Q_yaw: float = 1000
-    Q_vel: float = 1000
-    Q_act: float = 1000
-    R_control: float = 1000
-    W_no_go_zone: float = 50.0  # Weight for no-go zone penalty
+    Q_pos: float = 40.0  # position weight
+    Q_yaw: float = 1000.0
+    Q_vel: float = 1000.0
+    Q_act: float = 1000.0
+    R_control: float = 1000.0
+    # Penalize ||u_k - u_{k-1}||^2 (reduces rudder/sail chatter). Set 0 to disable.
+    R_delta: float = 0.0
+    W_no_go_zone: float = 50.0  # Weight for no-go zone penalty (origin/main)
     no_go_zone_angle: float = math.pi*10 / 180 # ±10 degrees no-go zone around wind direction
     rudder_limit: float = math.pi/3
     sail_limit: float = math.pi
+    # ``waypoint``: origin/main — index ``next_wp+k`` along dense traj, yaw/vel/act ref = 0.
+    # ``arclength``: arc-length horizon on closed loops; set Q_vel/Q_act carefully.
+    reference_mode: str = "waypoint"
 
 
 class LinearMPCFromYAML:
@@ -76,6 +175,114 @@ class LinearMPCFromYAML:
         self.wind_direction = 0.0  # Store current wind direction
         if CASADI_AVAILABLE:
             self._build_casadi_solver()
+
+    def _extract_state_vector(self, current_state, n: int) -> np.ndarray:
+        x0 = np.zeros(n)
+        if current_state is not None and len(current_state) >= 14:
+            x0_full = np.asarray(current_state[:14], dtype=float)
+            x0[0] = x0_full[0]
+            x0[1] = x0_full[1]
+            yaw_raw = float(x0_full[5])
+            x0[2] = _wrap_pi(yaw_raw) if self.cfg.reference_mode == "arclength" else yaw_raw
+            x0[3] = x0_full[6]
+            x0[4] = x0_full[7]
+            x0[5] = x0_full[11]
+            x0[6] = x0_full[12]
+            x0[7] = x0_full[13]
+        return x0
+
+    def _build_reference_waypoint(self, traj: np.ndarray, next_wp_idx: int, n: int, N: int) -> np.ndarray:
+        """Origin/main reference: positions only; yaw/vel/actuator refs stay zero."""
+        traj = np.asarray(traj, dtype=float)
+        xr = np.zeros((n, N))
+        for k in range(N):
+            idx = (int(next_wp_idx) + k) % len(traj)
+            xr[0, k] = traj[idx, 0]
+            xr[1, k] = traj[idx, 1]
+        return xr
+
+    def _build_reference_states(self, traj, next_wp_idx: int, n: int, N: int, yaw_anchor: float) -> np.ndarray:
+        xr = np.zeros((n, N))
+        yaw_ref_prev = float(yaw_anchor)
+        for k in range(N):
+            idx = (next_wp_idx + k) % len(traj)
+            idx_n = (idx + 1) % len(traj)
+            xr[0, k] = traj[idx, 0]
+            xr[1, k] = traj[idx, 1]
+            yaw_ref_raw = math.atan2(
+                float(traj[idx_n, 1]) - float(traj[idx, 1]),
+                float(traj[idx_n, 0]) - float(traj[idx, 0]),
+            )
+            yaw_ref_prev = _align_angle_near(yaw_ref_raw, yaw_ref_prev)
+            xr[2, k] = yaw_ref_prev
+        return xr
+
+    def _build_reference_states_along_path(
+        self,
+        traj: np.ndarray,
+        s_start: float,
+        n: int,
+        N: int,
+        ds: float,
+        yaw_anchor: float,
+        closed: bool,
+        speed_hint: float | None = None,
+        act_rudder: float = 0.0,
+        act_sail: float = 0.0,
+    ) -> np.ndarray:
+        """Reference states sampled along polyline arc length (matches guidance lookahead)."""
+        traj = np.asarray(traj, dtype=float)
+        lens = _polyline_edge_lengths(traj, closed)
+        xr = np.zeros((n, N))
+        yaw_ref_prev = float(yaw_anchor)
+        spd = max(0.0, float(speed_hint or 0.0))
+        for k in range(N):
+            s_k = float(s_start) + float(k) * float(ds)
+            xr[0, k], xr[1, k] = _point_at_arc_length(traj, lens, s_k, closed)
+            yaw_ref_raw = _tangent_heading_at_arc_length(traj, lens, s_k, closed)
+            yaw_ref_prev = _align_angle_near(yaw_ref_raw, yaw_ref_prev)
+            xr[2, k] = yaw_ref_prev
+            # Global-frame speed along path tangent (so Q_vel does not pull toward zero motion).
+            xr[3, k] = spd * math.cos(yaw_ref_prev)
+            xr[4, k] = spd * math.sin(yaw_ref_prev)
+            xr[6, k] = float(act_rudder)
+            xr[7, k] = float(act_sail)
+        return xr
+
+    def _make_reference_states(
+        self,
+        traj: np.ndarray,
+        next_wp_idx: int,
+        n: int,
+        N: int,
+        yaw_anchor: float,
+        s_path_start: float | None = None,
+        path_closed: bool = False,
+        speed_hint: float | None = None,
+        px: float | None = None,
+        py: float | None = None,
+        act_rudder: float = 0.0,
+        act_sail: float = 0.0,
+    ) -> np.ndarray:
+        """
+        Build the MPC reference horizon along path arc length.
+
+        Each step advances ``speed_hint * dt`` metres (not one waypoint index per step).
+        """
+        traj = np.asarray(traj, dtype=float)
+        if s_path_start is None and px is not None and py is not None:
+            s_path_start = _project_point_on_polyline(traj, float(px), float(py), path_closed)
+        if s_path_start is None:
+            lens = _polyline_edge_lengths(traj, path_closed)
+            cum = np.concatenate([[0.0], np.cumsum(lens[:-1])]) if lens.size else np.array([0.0])
+            idx = int(next_wp_idx) % max(1, len(traj))
+            seg = min(idx, len(cum) - 1)
+            s_path_start = float(cum[seg])
+        ds = max(0.3, float(speed_hint or 1.0) * float(self.cfg.dt))
+        return self._build_reference_states_along_path(
+            traj, float(s_path_start), n, N, ds, yaw_anchor, path_closed,
+            speed_hint=speed_hint, act_rudder=act_rudder, act_sail=act_sail,
+        )
 
     def _build_discrete_model(self, dt: float):
         # state: [px, py, yaw, vx, vy, yaw_rate, rudder_angle, sail_angle]
@@ -169,7 +376,13 @@ class LinearMPCFromYAML:
         Q[7, 7] = self.cfg.Q_act
         R = np.eye(m) * self.cfg.R_control
         return Q, R
-    
+
+    def _build_R_delta(self):
+        m = self.B_d.shape[1]
+        if self.cfg.R_delta <= 0.0:
+            return None
+        return np.eye(m) * float(self.cfg.R_delta)
+
     def _build_casadi_solver(self):
         """Build CasADi Opti stack solver for MPC"""
         if not CASADI_AVAILABLE:
@@ -193,29 +406,44 @@ class LinearMPCFromYAML:
         
         # Cost function
         Q, R = self._build_costs()
+        R_delta = self._build_R_delta()
+        use_arclength = self.cfg.reference_mode == "arclength"
         cost = 0
         for k in range(N):
-            # State tracking cost
-            state_error = X[:, k+1] - Xref[:, k]
+            if use_arclength:
+                err = X[:, k + 1] - Xref[:, k]
+                yaw_err = ca.fmod(err[2] + ca.pi, 2 * ca.pi) - ca.pi
+                state_error = ca.vertcat(
+                    err[0], err[1], yaw_err, err[3], err[4], err[5], err[6], err[7]
+                )
+            else:
+                # origin/main: position tracking; yaw/vel/act refs in Xref are zero
+                state_error = X[:, k + 1] - Xref[:, k]
             cost += ca.mtimes([state_error.T, Q, state_error])
-            # Control effort cost
             cost += ca.mtimes([U[:, k].T, R, U[:, k]])
-            
-            # No-go zone cost: penalize heading into the wind
-            # Compute angle difference between boat yaw and wind direction
-            yaw = X[2, k+1]  # Boat heading at step k+1
-            angle_diff = ca.fmod(yaw - wind_dir + ca.pi, 2*ca.pi) - ca.pi  # Normalize to [-pi, pi]
-            
-            # Gaussian-like penalty that peaks when heading directly into wind
-            # and decays outside the no-go zone
-            no_go_angle = self.cfg.no_go_zone_angle
-            
-            # Use smooth cost function: exponential penalty when within no-go zone
-            penalty = ca.exp(-((ca.fabs(angle_diff) )**2) / (2 * no_go_angle**2))
-            #cost += self.cfg.W_no_go_zone * penalty
-            penalty = ca.exp(-((ca.fabs(angle_diff) - np.pi)**2) / (2 * no_go_angle**2))
-            cost += self.cfg.W_no_go_zone * penalty
-        
+
+            if self.cfg.W_no_go_zone > 1e-12:
+                yaw = X[2, k + 1]
+                angle_diff = ca.fmod(yaw - wind_dir + ca.pi, 2 * ca.pi) - ca.pi
+                no_go_angle = self.cfg.no_go_zone_angle
+                if use_arclength:
+                    penalty = ca.exp(-((ca.fabs(angle_diff)) ** 2) / (2 * no_go_angle ** 2))
+                else:
+                    # origin/main: peak penalty near downwind (|angle_diff| ≈ pi)
+                    penalty = ca.exp(
+                        -((ca.fabs(angle_diff) - np.pi) ** 2) / (2 * no_go_angle ** 2)
+                    )
+                cost += self.cfg.W_no_go_zone * penalty
+
+        if R_delta is not None:
+            R_d_ca = ca.DM(R_delta)
+            u_prev = ca.vertcat(X0[6], X0[7])
+            du0 = U[:, 0] - u_prev
+            cost += ca.mtimes([du0.T, R_d_ca, du0])
+            for k in range(1, N):
+                du = U[:, k] - U[:, k - 1]
+                cost += ca.mtimes([du.T, R_d_ca, du])
+
         opti.minimize(cost) 
         
         # Dynamics constraints
@@ -244,130 +472,181 @@ class LinearMPCFromYAML:
         self.opti = opti
         self.opti_vars = {'X': X, 'U': U, 'X0': X0, 'Xref': Xref, 'wind_dir': wind_dir}
 
-    def solve(self, global_traj, next_wp_idx, environment, cur_time, use_warm_start=True, current_state=None):
+    def xref_from_state_traj(
+        self,
+        state_traj,
+        *,
+        yaw_anchor: float,
+        act_rudder: float = 0.0,
+        act_sail: float = 0.0,
+        n_horizon=None,
+        xy_only: bool = False,
+    ):
         """
-        Compute first control action using CasADi MPC solver with model A_d, B_d.
-        Returns (rudder_cmd, sail_cmd, success, yaw)
+        Build MPC reference ``xr`` shape ``(n, N)`` from short state traj.
+
+        ``state_traj`` columns ``[x, y, yaw, v_surge, yaw_rate]``, shape ``(T, 5)``.
+        Knots are interpolated onto the MPC horizon. Surge -> global vx, vy.
+
+        If ``xy_only``, only position refs are filled (matches table waypoint MPC).
         """
-        N = self.cfg.horizon
-        dt = self.cfg.dt
+        import math as _math
+        knots = np.asarray(state_traj, dtype=float)
+        if knots.ndim != 2 or knots.shape[1] < 5 or knots.shape[0] < 1:
+            raise ValueError("state_traj must have shape (T, 5) with T>=1")
+        N = int(self.cfg.horizon if n_horizon is None else n_horizon)
         n = self.A_d.shape[0]
-        m = self.B_d.shape[1]
-        
-        # Extract wind direction from environment
+        T = int(knots.shape[0])
+        xr = np.zeros((n, N), dtype=float)
+        yaw_prev = float(yaw_anchor)
+        for k in range(N):
+            u = 0.0 if T == 1 else (float(k) / float(max(N - 1, 1))) * float(T - 1)
+            i0 = int(_math.floor(u))
+            i1 = min(i0 + 1, T - 1)
+            a = float(u - i0)
+            p0, p1 = knots[i0], knots[i1]
+            x = (1.0 - a) * p0[0] + a * p1[0]
+            y = (1.0 - a) * p0[1] + a * p1[1]
+            yaw_raw = (1.0 - a) * p0[2] + a * p1[2]
+            if abs(p1[0] - p0[0]) + abs(p1[1] - p0[1]) > 1e-9:
+                yaw_raw = _math.atan2(p1[1] - p0[1], p1[0] - p0[0])
+            yaw_prev = _align_angle_near(float(yaw_raw), yaw_prev)
+            v_surge = max(0.0, (1.0 - a) * float(p0[3]) + a * float(p1[3]))
+            r_yaw = (1.0 - a) * float(p0[4]) + a * float(p1[4])
+            xr[0, k] = x
+            xr[1, k] = y
+            if not xy_only:
+                xr[2, k] = yaw_prev
+                xr[3, k] = v_surge * _math.cos(yaw_prev)
+                xr[4, k] = v_surge * _math.sin(yaw_prev)
+                xr[5, k] = r_yaw
+                xr[6, k] = float(act_rudder)
+                xr[7, k] = float(act_sail)
+        return xr
+
+    def _set_wind_from_environment(self, environment) -> None:
         try:
             if environment[TRUE_WIND] is not None:
-                wind = environment[TRUE_WIND]
-                # Wind direction is where wind comes FROM (meteorological convention)
-                self.wind_direction = wind.direction
+                self.wind_direction = environment[TRUE_WIND].direction
             else:
                 self.wind_direction = 0.0
-        except:
+        except Exception:
             self.wind_direction = 0.0
 
-        # Prepare reference trajectory (positions) for horizon
-        traj = np.array(global_traj)
-        # Build reference state sequence xr: for each k, xr = [px, py, yaw_ref, 0,0,0, 0,0]
-        xr = np.zeros((n, N))
-        for k in range(N):
-            idx = (next_wp_idx + k) % len(traj)
-            xr[0, k] = traj[idx, 0]
-            xr[1, k] = traj[idx, 1]
-            # yaw_ref left as 0 (we could compute heading to waypoint but leave to cost)
-
-        # Initial state: map incoming 14-state vector to 8-state used here
-        if current_state is not None and len(current_state) >= 14:
-            x0_full = np.asarray(current_state[:14], dtype=float)
-            x0 = np.zeros(n)
-            x0[0] = x0_full[0]
-            x0[1] = x0_full[1]
-            x0[2] = x0_full[5]  # yaw
-            x0[3] = x0_full[6]  # vx
-            x0[4] = x0_full[7]  # vy
-            x0[5] = x0_full[11] # yaw_rate
-            x0[6] = x0_full[12] # rudder_angle
-            x0[7] = x0_full[13] # sail_angle
-
-        else:
-            x0 = np.zeros(n)
-        # Use CasADi MPC solver if available
-        if CASADI_AVAILABLE and self.opti is not None:
+    def _solve_with_xref(self, x0, xr):
+        """Solve CasADi MPC (or LQR fallback) given prepared ``xr`` (n, N)."""
+        if CASADI_AVAILABLE and CHOOSE_CASADI_MPC and self.opti is not None:
             try:
-                # Set parameter values
-                self.opti.set_value(self.opti_vars['X0'], x0.reshape(-1, 1))
-                self.opti.set_value(self.opti_vars['Xref'], xr)
-                self.opti.set_value(self.opti_vars['wind_dir'], self.wind_direction)
-                
-                # Solve
+                self.opti.set_value(self.opti_vars["X0"], x0.reshape(-1, 1))
+                self.opti.set_value(self.opti_vars["Xref"], xr)
+                self.opti.set_value(self.opti_vars["wind_dir"], self.wind_direction)
                 sol = self.opti.solve()
-                
-                # Extract first control action
-                U_opt = sol.value(self.opti_vars['U'])
-                rudder_cmd = float(U_opt[0, 0])
-                sail_cmd = float(U_opt[1, 0])
-                
-                return rudder_cmd, sail_cmd, True, x0[2]
-                
+                U_opt = sol.value(self.opti_vars["U"])
+                return float(U_opt[0, 0]), float(U_opt[1, 0]), True, float(x0[2])
             except Exception as e:
-                # If solver fails, fallback to LQR
                 print(f"CasADi MPC solver failed: {e}, falling back to LQR")
-                return self._fallback_lqr(global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state)
-        else:
-            # CasADi not available: fallback to finite-horizon LQR
-            return self._fallback_lqr(global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state)
+        return self._fallback_lqr_xref(x0, xr)
 
-    def _fallback_lqr(self, global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state):
-        # Original LQR implementation preserved as fallback
+    def _fallback_lqr_xref(self, x0, xr):
         N = self.cfg.horizon
         n = self.A_d.shape[0]
         m = self.B_d.shape[1]
-        # Prepare xr same as in solve
-        traj = np.array(global_traj)
-        xr = np.zeros((n, N))
-        for k in range(N):
-            idx = (next_wp_idx + k) % len(traj)
-            xr[0, k] = traj[idx, 0]
-            xr[1, k] = traj[idx, 1]
-
-        if current_state is not None and len(current_state) >= 14:
-            x0_full = np.asarray(current_state[:14], dtype=float)
-            x0 = np.zeros(n)
-            x0[0] = x0_full[0]
-            x0[1] = x0_full[1]
-            x0[2] = x0_full[5]
-            x0[3] = x0_full[6]
-            x0[4] = x0_full[7]
-            x0[5] = x0_full[11]
-            x0[6] = x0_full[12]
-            x0[7] = x0_full[13]
-        else:
-            x0 = np.zeros(n)
-
         Q, R = self._build_costs()
         S_next = Q.copy()
         Ks = [np.zeros((m, n)) for _ in range(N)]
         for k in reversed(range(N)):
             A = self.A_d
             B = self.B_d
-            BT_S_B = B.T @ S_next @ B
-            inv_term = np.linalg.inv(R + BT_S_B)
+            inv_term = np.linalg.inv(R + B.T @ S_next @ B)
             K = inv_term @ (B.T @ S_next @ A)
             Ks[k] = K
-            S_k = Q + A.T @ S_next @ A - A.T @ S_next @ B @ K
-            S_next = S_k
-
+            S_next = Q + A.T @ S_next @ A - A.T @ S_next @ B @ K
         x = x0.copy()
         u_seq = np.zeros((m, N))
+        wrap_yaw = self.cfg.reference_mode == "arclength"
         for k in range(N):
-            x_ref = xr[:, k]
-            K = Ks[k]
-            u = -K @ (x - x_ref)
+            err = x - xr[:, k]
+            if wrap_yaw:
+                err[2] = _wrap_pi(err[2])
+            u = -Ks[k] @ err
             u[0] = np.clip(u[0], -self.cfg.rudder_limit, self.cfg.rudder_limit)
             u[1] = np.clip(u[1], -self.cfg.sail_limit, self.cfg.sail_limit)
             u_seq[:, k] = u
             x = self.A_d @ x + self.B_d @ u
+        return float(u_seq[0, 0]), float(u_seq[1, 0]), True, float(x0[2])
 
-        return float(u_seq[0, 0]), float(u_seq[1, 0]), True , x0[2]  # also return yaw for logging
+    def solve_state_traj(self, state_traj, environment, current_state=None, xy_only: bool = False):
+        """
+        Track explicit local state trajectory ``(T, 5)`` =
+        ``[x, y, yaw, v_surge, yaw_rate]``.
+
+        ``xy_only=True`` matches table waypoint MPC (position refs only).
+        Prefer ``reference_mode='arclength'`` when using full state refs.
+        """
+        n = self.A_d.shape[0]
+        self._set_wind_from_environment(environment)
+        x0 = self._extract_state_vector(current_state, n)
+        xr = self.xref_from_state_traj(
+            state_traj,
+            yaw_anchor=float(x0[2]),
+            act_rudder=float(x0[6]),
+            act_sail=float(x0[7]),
+            xy_only=bool(xy_only),
+        )
+        return self._solve_with_xref(x0, xr)
+
+    def solve(
+        self,
+        global_traj,
+        next_wp_idx,
+        environment,
+        cur_time,
+        use_warm_start=True,
+        current_state=None,
+        s_path_start=None,
+        path_closed=False,
+        speed_hint=None,
+    ):
+        """
+        Compute first control action using CasADi MPC solver with model A_d, B_d.
+        Returns (rudder_cmd, sail_cmd, success, yaw)
+
+        When ``s_path_start`` is set, the horizon reference follows arc length along
+        ``global_traj`` (consistent with polyline guidance in ``run.simulate``).
+        """
+        N = self.cfg.horizon
+        n = self.A_d.shape[0]
+        self._set_wind_from_environment(environment)
+        x0 = self._extract_state_vector(current_state, n)
+        traj = np.asarray(global_traj, dtype=float)
+        if self.cfg.reference_mode == "arclength":
+            xr = self._make_reference_states(
+                traj, next_wp_idx, n, N, x0[2], s_path_start, path_closed, speed_hint,
+                px=x0[0], py=x0[1], act_rudder=x0[6], act_sail=x0[7],
+            )
+        else:
+            xr = self._build_reference_waypoint(traj, next_wp_idx, n, N)
+        return self._solve_with_xref(x0, xr)
+
+    def _fallback_lqr(
+        self, global_traj, next_wp_idx, environment, cur_time, use_warm_start, current_state,
+        s_path_start=None, path_closed=False, speed_hint=None,
+    ):
+        # Original LQR implementation preserved as fallback
+        N = self.cfg.horizon
+        n = self.A_d.shape[0]
+        m = self.B_d.shape[1]
+        x0 = self._extract_state_vector(current_state, n)
+        traj = np.asarray(global_traj, dtype=float)
+        if self.cfg.reference_mode == "arclength":
+            xr = self._make_reference_states(
+                traj, next_wp_idx, n, N, x0[2], s_path_start, path_closed, speed_hint,
+                px=x0[0], py=x0[1], act_rudder=x0[6], act_sail=x0[7],
+            )
+        else:
+            xr = self._build_reference_waypoint(traj, next_wp_idx, n, N)
+
+        return self._fallback_lqr_xref(x0, xr)
 
 
 # Quick smoke test when run as script

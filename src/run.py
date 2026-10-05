@@ -1,5 +1,7 @@
+import math
 
 from heading_controller import heading_controller
+from smc_yaw_controller import EventTriggeredYawSMC, YawSMC
 from generate_global_traj import generate_global_trajectory
 from simulation import *
 from obstacles import Obstacle_Object
@@ -17,7 +19,6 @@ import numpy as np
 from gpu_backend import xp, to_cpu, to_gpu, HAS_CUPY
 import builtins
 import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
 from sail_angle import sail_angle
 from time import perf_counter
 from trajectory import*
@@ -28,17 +29,130 @@ import csv
 
 deq = solve
 len_wp = 5000*2
-global_traj,_,_ = generate_global_trajectory()
+# Built at import: uses env ``SAILBOAT_PATH_ID`` (default 1) and ``SAILBOAT_TRAJ_POINTS`` (default 10000).
+# ``main()`` can override with ``--path-id`` / ``--traj-points`` before ``scenario_1``.
+global_traj, _, _ = generate_global_trajectory()
+# Legacy: global ``visited`` was used with ``nearest_waypoint``; path following now uses
+# polyline projection + lookahead in ``simulate``. Kept for any external imports.
 visited = set()
+
+
 def main():
-    save=True
-    #save=False
-    
-    scenario_1(save=save)
+    import argparse
+
+    global global_traj
+
+    parser = argparse.ArgumentParser(description='Sailboat nonlinear simulation (run.py).')
+    parser.add_argument(
+        '--path-id',
+        type=int,
+        default=None,
+        metavar='ID',
+        help='Trajectory preset (1–4 B-splines, 7–12 open probes). Default: env SAILBOAT_PATH_ID or 1.',
+    )
+    parser.add_argument(
+        '--traj-points',
+        type=int,
+        default=None,
+        metavar='N',
+        help='Number of reference waypoints along the path (plot resolution). '
+             'Guidance/MPC downsample to 5000 internally. Default: env SAILBOAT_TRAJ_POINTS or 10000.',
+    )
+    parser.add_argument(
+        '--ieee-plots',
+        action='store_true',
+        help='After simulation, write IEEE-style figures to figs/ieee/ (uses Inputs.csv).',
+    )
+    parser.add_argument(
+        '--heading',
+        type=str,
+        default='mpc',
+        choices=('mpc', 'riccati', 'smc', 'et_smc'),
+        help='Rudder law: LinearMPC (default), Riccati, continuous YawSMC, or event-triggered YawSMC.',
+    )
+    parser.add_argument('--no-show', action='store_true', help='Do not open matplotlib windows.')
+    parser.add_argument('--smc-lambda', type=float, default=0.3)
+    parser.add_argument('--smc-k', type=float, default=0.20)
+    parser.add_argument('--smc-phi', type=float, default=0.30)
+    parser.add_argument(
+        '--smc-ff-gain',
+        type=float,
+        default=1.0,
+        help='Scale on (ψ̈d−fr)/gr feedforward; 1=full FF+SMC, 0=SMC only.',
+    )
+    parser.add_argument(
+        '--smc-cascade',
+        action='store_true',
+        help='Cascaded 2nd-order SMC: e_y,e_ψ → r_d → yaw-rate surface.',
+    )
+    parser.add_argument(
+        '--smc-lambda-y',
+        type=float,
+        default=0.015,
+        help='CTE → yaw-rate gain in cascade mode [rad/s per m].',
+    )
+    parser.add_argument('--et-smc-sigma', type=float, default=0.08)
+    parser.add_argument('--et-smc-tmax', type=float, default=0.5)
+    parser.add_argument(
+        '--smc-lookahead-s',
+        type=float,
+        default=30.0,
+        metavar='T',
+        help='Sample the path at s* + max(80, V*T) metres. Ignored if --smc-lookahead-m is set.',
+    )
+    parser.add_argument(
+        '--smc-lookahead-m',
+        type=float,
+        default=None,
+        metavar='L',
+        help='Fixed lookahead distance [m] for the SMC path sample (overrides --smc-lookahead-s).',
+    )
+    args = parser.parse_args()
+    if args.path_id is not None or args.traj_points is not None:
+        kw = {}
+        if args.path_id is not None:
+            kw['path_selected'] = args.path_id
+        if args.traj_points is not None:
+            kw['N'] = args.traj_points
+        global_traj, _, _ = generate_global_trajectory(**kw)
+        _pid = kw.get('path_selected', 'env')
+        print('Regenerated global_traj: path_id=%s, N=%d' % (_pid, len(global_traj)))
+
+    save = True
+    # save=False
+
+    scenario_1(
+        save=save,
+        heading=str(args.heading),
+        smc_lambda=float(args.smc_lambda),
+        smc_k=float(args.smc_k),
+        smc_phi=float(args.smc_phi),
+        smc_ff_gain=float(args.smc_ff_gain),
+        smc_cascade=bool(args.smc_cascade),
+        smc_lambda_y=float(args.smc_lambda_y),
+        smc_lookahead_s=float(args.smc_lookahead_s),
+        smc_lookahead_m=args.smc_lookahead_m,
+        et_smc_sigma=float(args.et_smc_sigma),
+        et_smc_tmax=float(args.et_smc_tmax),
+    )
+    if args.ieee_plots:
+        try:
+            from plot_ieee_sim import generate_all, load_from_csv
+            from pathlib import Path
+            import numpy as np
+            traj_xy = np.asarray(global_traj, dtype=float)[:, :2]
+            csv_p = Path('Inputs.csv')
+            if csv_p.exists():
+                generate_all(load_from_csv(csv_p, traj_xy), Path('figs/ieee'))
+            else:
+                print('IEEE plots skipped: Inputs.csv not found')
+        except Exception as e:
+            print('IEEE plots failed:', e)
     visited = set()
     """scenario_0(save=save)"""
     
-    plt.show()
+    if not args.no_show:
+        plt.show()
 
 
 
@@ -65,7 +179,7 @@ def init_data_arrays(n_states, N_steps, x0):
 def init_integrator(x0, sampletime, sparse=False):
     # init integrator
     fun = deq if not sparse else deq_sparse
-    integrator = ode(fun).set_integrator('dopri5')    
+    integrator = ode(fun).set_integrator('dopri5', nsteps=10000)
     integrator.set_initial_value(x0, 0)
     # init heading controller
     controller = heading_controller(sampletime, max_rudder_angle=85*pi/180)
@@ -73,7 +187,21 @@ def init_integrator(x0, sampletime, sparse=False):
     
     return integrator, controller
 
-def scenario_1(save=False):
+def scenario_1(
+    save=False,
+    heading="mpc",
+    smc_lambda=0.3,
+    smc_k=0.20,
+    smc_phi=0.30,
+    smc_ff_gain=1.0,
+    smc_cascade=False,
+    smc_lambda_y=0.015,
+    smc_lookahead_s=30.0,
+    smc_lookahead_m=None,
+    et_smc_sigma=0.08,
+    et_smc_tmax=0.5,
+):
+    global global_traj
     n_states = 12
     if actor_dynamics:
         n_states = 14
@@ -145,10 +273,19 @@ def scenario_1(save=False):
         path_planner = nlmpc_planner
         # (planner_update_interval already set above)
     
-    # Level 2: Linear MPC Trajectory Tracker (always used)
-    mpc_tracker = mpc_yaml.LinearMPCFromYAML(
-        mpc_yaml.LinearMPCConfig(horizon=50, dt=0.1)
+    # Level 2: Linear MPC (same weights for every path).
+    sampletime_mpc = 0.1
+    _mpc_ref = os.environ.get("SAILBOAT_MPC_REFERENCE", "waypoint").strip().lower()
+    if _mpc_ref not in ("waypoint", "arclength"):
+        _mpc_ref = "waypoint"
+    mpc_cfg = mpc_yaml.LinearMPCConfig(
+        horizon=50, dt=sampletime_mpc, reference_mode=_mpc_ref
     )
+    heading_law = str(heading).strip().lower()
+    if heading_law in ("smc", "et_smc", "riccati"):
+        mpc_tracker = None
+    else:
+        mpc_tracker = mpc_yaml.LinearMPCFromYAML(mpc_cfg)
 
     sim_wave = True
     sim_obstacles = False
@@ -183,9 +320,11 @@ def scenario_1(save=False):
             num_components_cfg = waves_cfg.get('num_components', 256)
             seed_cfg = waves_cfg.get('seed', None)
 
-            # use wind.direction (already in radians in scenario) for wave direction
+            # Wave propagation direction from YAML (fixed sea state); NOT tied to wind_direction.
+            wave_direction_cfg = param_dict['simulator']['initial'].get('wave_direction', 0.0)
+            wave_dir_rad = float(wave_direction_cfg) * pi / 180.0
             pm = JONSWAP(wind_speed=wind_speed_cfg,
-                         wind_dir=wind.direction if hasattr(wind, 'direction') else 0.0,
+                         wind_dir=wave_dir_rad,
                          gamma=gamma_cfg,
                          num_components=num_components_cfg,
                          seed=seed_cfg)
@@ -222,16 +361,29 @@ def scenario_1(save=False):
     environment[TRUE_WIND] = wind
     
     # simulation params
-    t_end = 110.0
+    t_end = 720
     print("Wind:Direction", wind.direction)
     #t_end = 57.
     sampletime = .1
     sail_sampletime = 0.5
     N_steps = int(t_end / sampletime)
-    # initial values
+    # initial values — place boat on the reference path (not a fixed origin unrelated to traj[0])
+    gt = np.asarray(global_traj, dtype=float)
     x0 = zeros(n_states)
     x0[VEL_X] = 0.
     ref_head = 0.0
+    if gt.ndim == 2 and gt.shape[0] >= 2 and gt.shape[1] >= 2:
+        x0[POS_X] = float(gt[0, 0])
+        x0[POS_Y] = float(gt[0, 1])
+        dx = float(gt[1, 0]) - x0[POS_X]
+        dy = float(gt[1, 1]) - x0[POS_Y]
+        if math.hypot(dx, dy) > 1e-6:
+            x0[YAW] = math.atan2(dy, dx)
+    # Heading SMC inverts 1/g_r ~ 1/V^2. Start with way-on so it cannot pirouette at rest.
+    if heading_law in ("smc", "et_smc"):
+        v0 = 2.0
+        x0[VEL_X] = v0 * math.cos(float(x0[YAW]))
+        x0[VEL_Y] = v0 * math.sin(float(x0[YAW]))
     
     if actor_dynamics:
         x0[SAIL_STATE] = 48*pi/180
@@ -246,9 +398,48 @@ def scenario_1(save=False):
     integrator2 = simple_integrator(deq_sparse)
     integrator2.set_initial_value(x0, 0)
     
-    controller2 = heading_controller(sampletime)
-
-    controller2.calculate_controller_params(YAW_TIMECONSTANT, Q=diag([1E-1, 100, 25])*0.001, r=ones((1,1))*1000)
+    if heading_law in ("smc", "et_smc"):
+        smc_kw = dict(
+            lambda_psi=float(smc_lambda),
+            k_psi=float(smc_k),
+            phi_psi=float(smc_phi),
+            ff_gain=float(smc_ff_gain),
+            cascade=bool(smc_cascade),
+            lambda_y=float(smc_lambda_y),
+            max_rudder_angle=35.0 * pi / 180.0,
+            consistent_surface=True,
+            min_turn_radius_m=8.0,
+        )
+        if heading_law == "et_smc":
+            controller2 = EventTriggeredYawSMC(
+                sampletime,
+                sigma=float(et_smc_sigma),
+                t_max=float(et_smc_tmax),
+                **smc_kw,
+            )
+            tag = "ET-YawSMC σ=%.3f Tmax=%.2fs" % (et_smc_sigma, et_smc_tmax)
+        else:
+            controller2 = YawSMC(sampletime, **smc_kw)
+            tag = "YawSMC"
+        if smc_lookahead_m is not None:
+            print(
+                "Heading: %s  λ=%.3f  k=%.3f  φ=%.3f  LOS sample L=%.1f m (no MPC)"
+                % (tag, smc_lambda, smc_k, smc_phi, float(smc_lookahead_m))
+            )
+        else:
+            print(
+                "Heading: %s  λ=%.3f  k=%.3f  φ=%.3f  LOS sample T=%.1f s (no MPC)"
+                % (tag, smc_lambda, smc_k, smc_phi, float(smc_lookahead_s))
+            )
+    else:
+        controller2 = heading_controller(sampletime)
+        controller2.calculate_controller_params(
+            YAW_TIMECONSTANT, Q=diag([1E-1, 100, 25]) * 0.001, r=ones((1, 1)) * 1000
+        )
+        if heading_law == "riccati":
+            print("Heading: Riccati PI (no MPC)")
+        else:
+            print("Heading: LinearMPC (Riccati PI computed but unused)")
 
 
     def set_predefined_sail_angle():
@@ -271,6 +462,7 @@ def scenario_1(save=False):
         
         return predefined_sail_angle
     
+    # origin/main: predefined sail schedule + MPC rudder/sail (MPC sail overwritten on most steps)
     sail_angle = set_predefined_sail_angle2()
     
 
@@ -283,99 +475,271 @@ def scenario_1(save=False):
         gust_gen = GustGenerator(tau=gusts_cfg.get('tau', 5.0), sigma=gusts_cfg.get('sigma', 1.0), seed=gusts_cfg.get('seed', None))
 
     reset_interval = gusts_cfg.get('reset_interval', 20.0) if isinstance(gusts_cfg, dict) else 20.0
+    ref_points = zeros((N_steps + 1, 2))
+    wind_log = zeros((N_steps + 1, 2))
+    aw_log = zeros((N_steps + 1, 2))
     x, t, separation, keel, sail_force, sail, r , obstacle_pos= simulate(
         N_steps, x, t, r, sail, environment, controller2, 
         integrator, sampletime, sail_sampletime, global_traj, wind, sail_angle, 
-        gust_gen, reset_interval, sim_obstacles, mpc_tracker, ref_heading,
-        path_planner=path_planner, planner_update_interval=planner_update_interval
+        gust_gen, reset_interval, sim_obstacles, mpc_tracker, ref_heading, ref_points,
+        path_planner=path_planner, planner_update_interval=planner_update_interval,
+        wind_log_arr=wind_log, apparent_wind_log_arr=aw_log,
+        lookahead_time_s=float(smc_lookahead_s) if heading_law in ("smc", "et_smc") else None,
+        lookahead_dist_m=float(smc_lookahead_m) if (heading_law in ("smc", "et_smc") and smc_lookahead_m is not None) else None,
+        heading_ref="los" if heading_law in ("smc", "et_smc") else "tangent",
     )
     #x2, t2, separation2, keel2, sail_force2, sail2, r2 , obstacle_pos2= simulate(N_steps, x2, t2, r2, sail, environment, controller2, 
     #                                                       integrator2, sampletime, sail_sampletime, global_traj, wind, sail_angle, None, None, False,mpc_tracker)
 
     with open('Inputs.csv', 'w', newline='') as csvfile:
-    # Create a writer object
         writer = csv.writer(csvfile)
-        writer.writerow(['Time', 'X Position', 'Y Position', 'Heading', 'Rudder Angle', 'Sail Angle'])
+        writer.writerow([
+            'Time', 'X', 'Y', 'Yaw', 'Vx', 'Vy', 'Vz', 'Roll', 'Pitch', 'YawRate',
+            'Rudder', 'Sail', 'RefHeading', 'RefLx', 'RefLy', 'WindSpeed', 'ApparentWindSpeed',
+        ])
         for i in range(N_steps + 1):
-            writer.writerow([t[i], x[POS_X, i], x[POS_Y, i], x[YAW, i], r[i], sail[i]])
+            writer.writerow([
+                t[i], x[POS_X, i], x[POS_Y, i], x[YAW, i],
+                x[VEL_X, i], x[VEL_Y, i], x[VEL_Z, i],
+                x[ROLL, i], x[PITCH, i], x[YAW_RATE, i],
+                r[i], sail[i], ref_heading[i],
+                ref_points[i, 0], ref_points[i, 1],
+                wind_log[i, 0], aw_log[i, 0],
+            ])
 
 
-    plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=sail_force, keel_force=keel, separation=separation, wind=wind, append=append,obstacle_positions = obstacle_pos,global_trajectory=global_traj, water_current=environment[WATER_CURRENT])
+    plots_maneuvers(
+        t,
+        x,
+        r,
+        sail,
+        ref_heading,
+        save,
+        sail_force=sail_force,
+        keel_force=keel,
+        separation=separation,
+        wind=wind,
+        append=append,
+        obstacle_positions=obstacle_pos,
+        global_trajectory=global_traj,
+        water_current=environment[WATER_CURRENT],
+        followed_ref_points=ref_points,
+        wind_log=wind_log,
+        apparent_wind_log=aw_log,
+        wave_env=environment[WAVE],
+    )
 
 
     
     
 
-def plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=None, keel_force=None, separation=None, wind=None, append="",obstacle_positions= None,global_trajectory=None, water_current=None):
-    # plots
+def _save_fig_ieee(fig, stem: str, append: str = "") -> None:
+    """Save figure as IEEE PDF+PNG under figs/ieee/ and legacy EPS under figs/."""
+    os.makedirs('figs', exist_ok=True)
+    os.makedirs('figs/ieee', exist_ok=True)
+    base = stem + append
+    fig.savefig('figs/ieee/' + base + '.pdf')
+    fig.savefig('figs/ieee/' + base + '.png')
+    try:
+        fig.savefig('figs/' + base + '.eps')
+    except Exception:
+        pass
+
+
+def _cross_track_polyline(traj_xy, px, py, closed: bool) -> float:
+    """Perpendicular distance to path polyline (same metric as MPC guidance)."""
+    geom = _prepare_polyline_geometry(np.asarray(traj_xy, dtype=float), closed)
+    _, si, u = _project_point_on_polyline_geom(geom, float(px), float(py))
+    sj = int(geom.sj_idx[si])
+    ax, ay = float(geom.traj[si, 0]), float(geom.traj[si, 1])
+    bx, by = float(geom.traj[sj, 0]), float(geom.traj[sj, 1])
+    qx = ax + float(u) * (bx - ax)
+    qy = ay + float(u) * (by - ay)
+    return float(math.hypot(float(px) - qx, float(py) - qy))
+
+
+def _wave_speed_direction(wave) -> tuple[float, float]:
+    """Peak phase speed [m/s] and propagation direction [rad] (global x-y frame)."""
+    g = 9.81
+    if wave is None:
+        return 0.0, 0.0
+    if hasattr(wave, "omega_p"):
+        speed = g / float(wave.omega_p)
+        if hasattr(wave, "dirs") and hasattr(wave, "amps"):
+            w = np.abs(np.asarray(wave.amps)) ** 2
+            dirs = np.asarray(wave.dirs, dtype=float)
+            wsum = float(np.sum(w))
+            if wsum > 1e-18:
+                mx = float(np.sum(w * np.cos(dirs)) / wsum)
+                my = float(np.sum(w * np.sin(dirs)) / wsum)
+                return speed, math.atan2(my, mx)
+        if hasattr(wave, "sample_wave"):
+            sw = wave.sample_wave()
+            return speed, float(sw["direction"])
+        return speed, float(getattr(wave, "wind_dir", 0.0))
+    length = float(getattr(wave, "length", 0.0))
+    direction = float(getattr(wave, "direction", 0.0))
+    if abs(direction) > 2.0 * pi:
+        direction = direction * pi / 180.0
+    if length > 1e-6:
+        speed = math.sqrt(g * length / (2.0 * pi))
+    else:
+        speed = 0.0
+    return speed, direction
+
+
+def _draw_fixed_direction_arrow(
+    ax,
+    direction_rad: float,
+    anchor_xy: tuple[float, float],
+    length_data: float,
+    *,
+    color: str,
+) -> None:
+    """Fixed-length arrow in data coordinates (bearing matches plot x-y axes)."""
+    import matplotlib.patches as mpatches
+
+    ax_x, ax_y = anchor_xy
+    ux = math.cos(direction_rad)
+    uy = math.sin(direction_rad)
+    patch = mpatches.FancyArrowPatch(
+        (ax_x, ax_y),
+        (ax_x + length_data * ux, ax_y + length_data * uy),
+        arrowstyle="-|>",
+        mutation_scale=22,
+        linewidth=2.5,
+        color=color,
+        zorder=15,
+        clip_on=False,
+    )
+    patch.set_transform(ax.transData)
+    ax.add_patch(patch)
+
+
+def plots_maneuvers(
+    t,
+    x,
+    r,
+    sail,
+    ref_heading,
+    save,
+    sail_force=None,
+    keel_force=None,
+    separation=None,
+    wind=None,
+    append="",
+    obstacle_positions=None,
+    global_trajectory=None,
+    water_current=None,
+    followed_ref_points=None,
+    wind_log=None,
+    apparent_wind_log=None,
+    wave_env=None,
+):
     if save:
-        os.makedirs('figs', exist_ok=True)    
+        os.makedirs('figs', exist_ok=True)
+        os.makedirs('figs/ieee', exist_ok=True)
+        try:
+            from ieee_plot_style import apply_ieee_style
+            apply_ieee_style()
+        except Exception:
+            pass
     speeds = [x[VEL_X, :], x[VEL_Y, :], x[VEL_Z, :]]
     speed_axlabels = ['Time / s', 'Speed / m/s']
     speed_labels = ['Forward', 'Leeway', 'Vertical']
     
     fig_speed, tmp = plot_time_fig(time=t, data=speeds, labels=speed_labels, ax_labels=speed_axlabels)
     
-    angles = [x[ROLL, :], x[PITCH, :]]#, x[YAW, :]]
-    angles_labels = ['Roll', 'Pitch']#, 'Heading']
+    angles = [x[ROLL, :], x[PITCH, :], x[YAW_RATE, :]]
+    angles_labels = ['Roll', 'Pitch', 'Yaw rate']
     axlabels = ['Time / s', 'Angles / degree']
     scale = 180/pi
     
     fig_ang, tmp = plot_time_fig(time=t, data=angles, labels=angles_labels, ax_labels=axlabels, scale=scale)
     
     
-    # Plot actual path (red solid) and reference trajectory (blue dashed)
-    fig_traj, ax_traj = plot_series(x[POS_X, :], x[POS_Y, :], xlabel='$x_g$ / m', ylabel='$y_g$ / m', label='Actual Path', legend=False)
-    actual_path_line = ax_traj.lines[-1]  # last line is actual path
-    plot_arrows(x[POS_X, :], x[POS_Y, :], x[YAW, :], fig=fig_traj, ax=ax_traj, color='red')
-    start_marker, = ax_traj.plot(x[POS_X, 0], x[POS_Y, 0], marker='x', color='b', markersize=10, linestyle='None', label='Start')
+    # Trajectory: reference path and actual boat path only
+    fig_traj, ax_traj = plt.subplots(figsize=(6.0, 5.0))
+    traj_xy = np.asarray(global_trajectory, dtype=float)[:, :2]
+    ax_traj.plot(
+        traj_xy[:, 0],
+        traj_xy[:, 1],
+        color="blue",
+        linestyle="--",
+        lw=1.5,
+        label="Reference trajectory",
+    )
+    ax_traj.plot(
+        x[POS_X, :],
+        x[POS_Y, :],
+        color="red",
+        lw=1.5,
+        label="Boat trajectory",
+    )
+    ax_traj.set_xlabel("$x_g$ / m")
+    ax_traj.set_ylabel("$y_g$ / m")
+    ax_traj.set_aspect("equal", adjustable="box")
+    ax_traj.grid(True, alpha=0.35)
+    ax_traj.legend(loc="best", fontsize=9)
 
-    # Reference trajectory (global, blue dashed)
-    x_traj = np.zeros(len(global_trajectory))
-    y_traj = np.zeros(len(global_trajectory))
-    for i in range(len(global_trajectory)):
-        x_traj[i] = global_trajectory[i][0]
-        y_traj[i] = global_trajectory[i][1]
-    ref_traj_line, = ax_traj.plot(x_traj, y_traj, color='blue', linestyle='--', lw=2, label='Reference Trajectory')
+    ws = float(getattr(wind, "strength", 0.0))
+    wdir = math.atan2(float(wind.y), float(wind.x))
+    wave_obj = wave_env if wave_env is not None else (
+        environment[WAVE] if WAVE < len(environment) else None
+    )
+    wave_speed, wave_dir = _wave_speed_direction(wave_obj)
 
-    # Wind arrow (green)
-    dx = wind.strength * np.cos(wind.direction)
-    dy = wind.strength * np.sin(wind.direction)
-    mag = float(np.hypot(dx, dy))
-    head_length = 4 * mag if 0.2 * mag > 0.8 else 0.8
-    head_width = 2 * mag if 0.05 * mag > 0.4 else 0.4
-    wind_arrow = ax_traj.arrow(0,50, 10*dx, 10*dy, width = 2, head_width=head_width, head_length=head_length, length_includes_head=True, fc='green', ec='green')
+    xlim = ax_traj.get_xlim()
+    ylim = ax_traj.get_ylim()
+    xw = xlim[1] - xlim[0]
+    yh = ylim[1] - ylim[0]
+    span = builtins.max(float(xw), float(yh), 1.0)
+    arrow_len = 0.10 * span
+    # Left of center so arrows do not sit on trajectories or the speed box (right).
+    x_arr = float(xlim[0] + 0.28 * xw)
+    y_wind = float(ylim[0] + 0.78 * yh)
+    y_wave = float(ylim[0] + 0.22 * yh)
 
-    # Current arrow (cyan)
-    current_handle = None
-    if water_current is not None and water_current.speed > 0:
-        current_dir_rad = water_current.direction
-        current_dx = 5 * np.cos(current_dir_rad)
-        current_dy = 5 * np.sin(current_dir_rad)
-        ax_traj.arrow(0, 20, 10*current_dx, 10*current_dy, width = 2, head_width=15, head_length=10, length_includes_head=True, fc='cyan', ec='cyan')
-        current_handle = Line2D([0], [0], color='cyan', lw=2, label='Current')
+    ax_traj.text(
+        0.97,
+        0.5,
+        "Wind: %.1f m/s\nWave: %.1f m/s" % (ws, wave_speed),
+        transform=ax_traj.transAxes,
+        ha="right",
+        va="center",
+        fontsize=9,
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="white", alpha=0.9, edgecolor="0.75"),
+        zorder=16,
+    )
+    _draw_fixed_direction_arrow(ax_traj, wdir, (x_arr, y_wind), arrow_len, color="#2ca02c")
+    _draw_fixed_direction_arrow(ax_traj, wave_dir, (x_arr, y_wave), arrow_len, color="#1f77b4")
 
-    # Legend handles: use actual plot lines for color consistency
-    legend_handles = [actual_path_line, ref_traj_line]
-    legend_labels = ['Actual Path', 'Reference Trajectory']
-    legend_handles.append(Line2D([0], [0], color='green', lw=2, label='Wind'))
-    legend_labels.append('Wind')
-    if current_handle:
-        legend_handles.append(current_handle)
-        legend_labels.append('Current')
-    legend_handles.append(start_marker)
-    legend_labels.append('Start')
+    tip_wy = float(y_wind + arrow_len * math.sin(wdir))
+    tip_xy = float(y_wave + arrow_len * math.sin(wave_dir))
 
-    ax_traj.legend(legend_handles, legend_labels)
-    x_traj = np.zeros(len(global_trajectory))
-    y_traj = np.zeros(len(global_trajectory))
-    for i in range(len(global_trajectory)):
-        x_traj[i] = global_trajectory[i][0]
-        y_traj[i] = global_trajectory[i][1]
+    ax_traj.text(
+        x_arr,
+        builtins.max(float(y_wind), tip_wy) + 0.045 * yh,
+        "Wind",
+        ha="center",
+        va="bottom",
+        fontsize=9,
+        color="#2ca02c",
+        zorder=16,
+        clip_on=False,
+    )
+    ax_traj.text(
+        x_arr,
+        builtins.min(float(y_wave), tip_xy) - 0.055 * yh,
+        "Wave",
+        ha="center",
+        va="top",
+        fontsize=9,
+        color="#1f77b4",
+        zorder=16,
+        clip_on=False,
+    )
 
-        
-    #print(x_traj, y_traj)
-    ax_traj.plot(x_traj, y_traj, 'g--', label='Global Trajectory')
     color = None
     if obstacle_positions is not None:
         # try to get obstacle objects for colors/labels from the environment
@@ -417,16 +781,36 @@ def plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=None, keel_forc
     heading_labels = ['Heading', 'Reference', 'Drift']
     fig_heading, ax_heading = plot_time_fig(time=t, data=heading_data, labels=heading_labels, ax_labels=axlabels, scale=scale, ticks='ang')
     
-    # Calculate trajectory tracking error (distance from reference trajectory)
+    # Cross-track error: perpendicular distance to path polyline (not nearest vertex).
+    traj_xy = np.asarray(global_trajectory, dtype=float)[:, :2]
+    path_closed = _infer_polyline_closed(traj_xy)
     tracking_error = np.zeros(len(t))
     for i in range(len(t)):
-        # Find closest point on reference trajectory
-        distances = np.sqrt((x_traj - x[POS_X, i])**2 + (y_traj - x[POS_Y, i])**2)
-        tracking_error[i] = np.min(distances)
+        tracking_error[i] = _cross_track_polyline(
+            traj_xy, x[POS_X, i], x[POS_Y, i], path_closed
+        )
     
-    # Trajectory tracking error plot
-    fig_error, ax_error = plot_series(t, tracking_error, xlabel='Time / s', ylabel='Tracking Error / m', label='Distance from Reference')
+    fig_error, ax_error = plot_series(t, tracking_error, xlabel='Time (s)', ylabel='Cross-track error (m)', label='Polyline cross-track')
     ax_error.legend()
+    
+    # Wind speed time series
+    fig_wind = None
+    if wind_log is not None and np.asarray(wind_log).shape[0] == len(t):
+        wl = np.asarray(wind_log, dtype=float)
+        fig_wind, ax_wind = plot_series(t, wl[:, 0], xlabel='Time (s)', ylabel='Wind speed (m/s)', label='True wind')
+        if apparent_wind_log is not None and np.asarray(apparent_wind_log).shape[0] == len(t):
+            awl = np.asarray(apparent_wind_log, dtype=float)
+            fig_wind, ax_wind = plot_series(
+                t, awl[:, 0], xlabel='Time (s)', ylabel='Wind speed (m/s)',
+                label='Apparent wind', fig=fig_wind, ax=ax_wind, legend=True,
+            )
+        ax_wind.legend()
+    elif wind is not None:
+        ws = float(getattr(wind, 'strength', 0.0))
+        fig_wind, ax_wind = plot_series(
+            t, np.full(len(t), ws), xlabel='Time (s)', ylabel='Wind speed (m/s)', label='True wind (constant)',
+        )
+        ax_wind.legend()
     
     # Rudder command plot
     rudder_deg = r * 180 / pi
@@ -439,13 +823,16 @@ def plots_maneuvers(t, x, r, sail, ref_heading, save, sail_force=None, keel_forc
     ax_sail.legend()
     
     if save: 
-        fig_heading.savefig('figs/heading'+append+'.eps')
-        fig_ang.savefig('figs/angles'+append+'.eps')
-        fig_speed.savefig('figs/speeds'+append+'.eps')
-        fig_traj.savefig('figs/trajectories'+append+'.eps')
-        fig_error.savefig('figs/tracking_error'+append+'.eps')
-        fig_rudder.savefig('figs/rudder_command'+append+'.eps')
-        fig_sail.savefig('figs/sail_command'+append+'.eps')
+        _save_fig_ieee(fig_heading, 'heading', append)
+        _save_fig_ieee(fig_ang, 'angles', append)
+        _save_fig_ieee(fig_speed, 'speeds', append)
+        _save_fig_ieee(fig_traj, 'trajectories', append)
+        _save_fig_ieee(fig_error, 'tracking_error', append)
+        _save_fig_ieee(fig_rudder, 'rudder_command', append)
+        _save_fig_ieee(fig_sail, 'sail_command', append)
+        if fig_wind is not None:
+            _save_fig_ieee(fig_wind, 'wind_speed', append)
+        print('IEEE figures saved -> figs/ieee/')
         
     
 
@@ -512,7 +899,315 @@ def plot_leeways(t, separation, vx, vy):
     ax.set_ylim([0, 1])
     return fig, ax
     
-def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sampletime, sail_sampletime, trajectory, wind=None, predefined_sail_angle=None, gust_gen=None, reset_interval=None, sim_obstacles=False, mpc_tracker=None, ref_heading_arr=None, path_planner=None, planner_update_interval=1.0):
+def _wrap_pi(a):
+    return (float(a) + math.pi) % (2.0 * math.pi) - math.pi
+
+
+# Max waypoints used by guidance/MPC per step (dense paths are downsampled for speed).
+MAX_CONTROL_TRAJ_POINTS = 5000
+
+
+def _polyline_edge_lengths(traj_xy: np.ndarray, closed: bool) -> np.ndarray:
+    """Chord lengths for each segment; closed adds edge (N-1)->0."""
+    traj_xy = np.asarray(traj_xy, dtype=float)
+    n = traj_xy.shape[0]
+    if n < 2:
+        return np.array([], dtype=float)
+    if closed:
+        j = (np.arange(n) + 1) % n
+        d = traj_xy[j] - traj_xy
+    else:
+        d = np.diff(traj_xy, axis=0)
+    return np.linalg.norm(d, axis=1)
+
+
+class _PolylineGeom:
+    """Precomputed polyline arrays for fast projection / arc-length queries."""
+
+    __slots__ = ("traj", "closed", "lens", "cum_starts", "cum_ends", "perim", "n", "sj_idx")
+
+    def __init__(self, traj_xy: np.ndarray, closed: bool):
+        self.traj = np.asarray(traj_xy, dtype=float)
+        self.closed = bool(closed)
+        self.n = int(self.traj.shape[0])
+        self.lens = _polyline_edge_lengths(self.traj, self.closed)
+        self.cum_starts = np.concatenate([[0.0], np.cumsum(self.lens[:-1])]) if self.lens.size else np.array([0.0])
+        self.cum_ends = self.cum_starts + self.lens if self.lens.size else np.array([0.0])
+        self.perim = float(np.sum(self.lens))
+        if self.closed:
+            self.sj_idx = (np.arange(len(self.lens)) + 1) % self.n
+        else:
+            self.sj_idx = np.arange(1, len(self.lens) + 1)
+
+
+def _prepare_polyline_geometry(traj_xy: np.ndarray, closed: bool) -> _PolylineGeom:
+    return _PolylineGeom(traj_xy, closed)
+
+
+def _downsample_trajectory(traj_xy: np.ndarray, max_points: int) -> np.ndarray:
+    traj_xy = np.asarray(traj_xy, dtype=float)
+    n = traj_xy.shape[0]
+    if n <= max_points:
+        return traj_xy
+    idx = np.linspace(0, n - 1, max_points, dtype=int)
+    return traj_xy[idx]
+
+
+def _project_point_on_polyline_geom(geom: _PolylineGeom, px: float, py: float):
+    """Vectorized orthogonal projection. Returns (s_arc, seg_idx, u_on_seg)."""
+    if geom.lens.size == 0:
+        return 0.0, 0, 0.0
+    ax = geom.traj[: len(geom.lens), 0]
+    ay = geom.traj[: len(geom.lens), 1]
+    bx = geom.traj[geom.sj_idx, 0]
+    by = geom.traj[geom.sj_idx, 1]
+    abx = bx - ax
+    aby = by - ay
+    apx = px - ax
+    apy = py - ay
+    denom = abx * abx + aby * aby
+    u = np.zeros_like(denom)
+    mask = denom > 1e-18
+    u[mask] = (apx[mask] * abx[mask] + apy[mask] * aby[mask]) / denom[mask]
+    u = np.clip(u, 0.0, 1.0)
+    qx = ax + u * abx
+    qy = ay + u * aby
+    d2 = (px - qx) ** 2 + (py - qy) ** 2
+    si = int(np.argmin(d2))
+    best_s = float(geom.cum_starts[si] + u[si] * geom.lens[si])
+    return best_s, si, float(u[si])
+
+
+def _point_at_arc_length_geom(geom: _PolylineGeom, s: float):
+    """Return (x, y, mpc_ref_idx) at arc length ``s``."""
+    if geom.perim < 1e-9:
+        return float(geom.traj[0, 0]), float(geom.traj[0, 1]), 0
+    if geom.closed:
+        s = float(s) % geom.perim
+    else:
+        s = float(builtins.min(builtins.max(0.0, s), geom.perim))
+    si = int(np.searchsorted(geom.cum_ends, s, side="right") - 1)
+    si = builtins.max(0, builtins.min(si, len(geom.lens) - 1))
+    seg_start = float(geom.cum_starts[si])
+    u = (s - seg_start) / float(geom.lens[si]) if geom.lens[si] > 1e-12 else 0.0
+    u = builtins.max(0.0, builtins.min(1.0, u))
+    ax, ay = float(geom.traj[si, 0]), float(geom.traj[si, 1])
+    sj = int(geom.sj_idx[si])
+    bx, by = float(geom.traj[sj, 0]), float(geom.traj[sj, 1])
+    return ax + u * (bx - ax), ay + u * (by - ay), sj % geom.n
+
+
+def _tangent_heading_at_arc_length_geom(geom: _PolylineGeom, s: float, ds: float = 2.0):
+    x0, y0, _ = _point_at_arc_length_geom(geom, s)
+    x1, y1, _ = _point_at_arc_length_geom(geom, s + float(ds))
+    return math.atan2(float(y1) - float(y0), float(x1) - float(x0))
+
+
+def _infer_polyline_closed(traj_xy: np.ndarray) -> bool:
+    """Heuristic: closed loops have a small seam gap vs open B-spline legs."""
+    traj_xy = np.asarray(traj_xy, dtype=float)
+    n = traj_xy.shape[0]
+    if n < 4:
+        return False
+    d_end = math.hypot(float(traj_xy[0, 0] - traj_xy[-1, 0]), float(traj_xy[0, 1] - traj_xy[-1, 1]))
+    lens_o = _polyline_edge_lengths(traj_xy, closed=False)
+    p_open = float(np.sum(lens_o)) if lens_o.size else 0.0
+    if p_open < 1e-6:
+        return False
+    return d_end < builtins.max(40.0, 0.08 * p_open)
+
+
+def _project_point_on_polyline(traj_xy: np.ndarray, px: float, py: float, closed: bool):
+    """
+    Orthogonal projection of (px,py) onto polyline. Returns (s_arc, seg_idx, u_on_seg)
+    where s_arc is distance along polyline from vertex 0, seg_idx is segment index,
+    u_on_seg in [0,1] parameter from traj_xy[seg_idx] toward next vertex.
+    """
+    geom = _prepare_polyline_geometry(traj_xy, closed)
+    s, seg, u = _project_point_on_polyline_geom(geom, px, py)
+    return s, seg, u
+
+
+def _align_arc_to_forward_progress(s_raw: float, s_prev: float, perim: float) -> float:
+    """
+    On a closed loop, orthogonal projection can land on the wrong lap/segment.
+    Pick s_raw + k*perim (k in {-1,0,1}) with smallest forward arc length from s_prev.
+    """
+    if perim < 1e-9:
+        return float(s_raw)
+    best_cand = float(s_raw)
+    best_fwd = float("inf")
+    for k in (-1, 0, 1):
+        cand = float(s_raw) + float(k) * perim
+        fwd = (cand - float(s_prev)) % perim
+        if fwd < best_fwd:
+            best_fwd = fwd
+            best_cand = cand
+    return best_cand
+
+
+def _tangent_heading_at_arc_length(
+    traj_xy: np.ndarray, lens: np.ndarray, s: float, closed: bool, ds: float = 2.0
+) -> float:
+    """Path tangent heading [rad] at arc length ``s`` (forward along stored polyline order)."""
+    x0, y0, _ = _point_at_arc_length(traj_xy, lens, s, closed)
+    x1, y1, _ = _point_at_arc_length(traj_xy, lens, s + float(ds), closed)
+    return math.atan2(float(y1) - float(y0), float(x1) - float(x0))
+
+
+def _point_at_arc_length(traj_xy: np.ndarray, lens: np.ndarray, s: float, closed: bool):
+    """Return (x, y, mpc_ref_idx) at arc length ``s`` from start of polyline (vertex 0)."""
+    traj_xy = np.asarray(traj_xy, dtype=float)
+    n = traj_xy.shape[0]
+    n_seg = len(lens)
+    perim = float(np.sum(lens))
+    if perim < 1e-9:
+        return float(traj_xy[0, 0]), float(traj_xy[0, 1]), 0
+    cum_starts = np.concatenate([[0.0], np.cumsum(lens[:-1])])
+    if closed:
+        s = float(s) % perim
+    else:
+        s = float(builtins.min(builtins.max(0.0, s), perim))
+    for si in range(n_seg):
+        seg_start = float(cum_starts[si])
+        seg_end = seg_start + float(lens[si])
+        if s <= seg_end + 1e-9:
+            u = (s - seg_start) / lens[si] if lens[si] > 1e-12 else 0.0
+            u = builtins.max(0.0, builtins.min(1.0, u))
+            ax, ay = float(traj_xy[si, 0]), float(traj_xy[si, 1])
+            sj = (si + 1) % n if closed else si + 1
+            bx, by = float(traj_xy[sj, 0]), float(traj_xy[sj, 1])
+            lx = ax + u * (bx - ax)
+            ly = ay + u * (by - ay)
+            return lx, ly, int(sj % n)
+    sj = n - 1
+    return float(traj_xy[sj, 0]), float(traj_xy[sj, 1]), int(sj)
+
+
+def _lookahead_polyline_target(
+    geom: _PolylineGeom,
+    px: float,
+    py: float,
+    lookahead_dist: float,
+    s_progress: float | None = None,
+    s_cap: float | None = None,
+):
+    """
+    Project onto polyline, advance ``lookahead_dist`` along arc length.
+    Returns (lx, ly, mpc_ref_idx, s_proj, s_lo, ref_heading_tangent).
+    """
+    if geom.lens.size == 0:
+        return float(geom.traj[0, 0]), float(geom.traj[0, 1]), 0, 0.0, 0.0, 0.0
+    perim = geom.perim
+
+    s_proj, _, _ = _project_point_on_polyline_geom(geom, px, py)
+    if geom.closed and s_progress is not None and perim > 1e-9:
+        s_proj = _align_arc_to_forward_progress(s_proj, float(s_progress), perim)
+    elif not geom.closed and s_progress is not None:
+        s_proj = builtins.max(float(s_proj), float(s_progress))
+
+    s_lo = float(s_proj) + float(lookahead_dist)
+    if s_cap is not None:
+        s_lo = builtins.min(s_lo, float(s_cap))
+    if not geom.closed:
+        s_lo = builtins.min(s_lo, perim)
+    elif s_cap is None:
+        s_lo = s_lo % perim if perim > 1e-9 else 0.0
+
+    lx, ly, mpc_idx = _point_at_arc_length_geom(geom, s_lo)
+    ref_h = _tangent_heading_at_arc_length_geom(geom, s_lo)
+    return lx, ly, int(mpc_idx), float(s_proj), float(s_lo), float(ref_h)
+
+
+def _forward_path_buffer(
+    geom: _PolylineGeom,
+    px: float,
+    py: float,
+    buffer_size: int,
+    s_progress: float | None = None,
+    advance_threshold_m: float = 10.0,
+    s_cap: float | None = None,
+):
+    """Wrapper around :func:`path_guidance.forward_path_buffer` for ``_PolylineGeom``."""
+    from path_guidance import PolylineGeom, forward_path_buffer
+
+    pg = PolylineGeom(
+        geom.traj,
+        geom.closed,
+        geom.lens,
+        geom.cum_starts,
+        geom.cum_ends,
+        geom.perim,
+        geom.n,
+        geom.sj_idx,
+    )
+    return forward_path_buffer(
+        pg,
+        px,
+        py,
+        buffer_size,
+        s_progress,
+        advance_threshold_m=advance_threshold_m,
+        s_cap=s_cap,
+    )
+
+
+def _mpc_forward_buffer_enabled(path_closed: bool, mpc_tracker) -> bool:
+    if mpc_tracker is None:
+        return False
+    mode = os.environ.get("SAILBOAT_MPC_FORWARD_BUFFER", "auto").strip().lower()
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if mode in ("0", "false", "no", "off"):
+        return False
+    return bool(path_closed)
+
+
+def _mpc_forward_buffer_size() -> int:
+    try:
+        return max(2, int(os.environ.get("SAILBOAT_MPC_BUFFER_SIZE", "100")))
+    except ValueError:
+        return 100
+
+
+def simulate(
+    N_steps,
+    x,
+    t,
+    r,
+    sail,
+    environment,
+    controller,
+    integrator,
+    sampletime,
+    sail_sampletime,
+    trajectory,
+    wind=None,
+    predefined_sail_angle=None,
+    gust_gen=None,
+    reset_interval=None,
+    sim_obstacles=False,
+    mpc_tracker=None,
+    ref_heading_arr=None,
+    ref_point_arr=None,
+    path_planner=None,
+    planner_update_interval=1.0,
+    wind_log_arr=None,
+    apparent_wind_log_arr=None,
+    pid_heading=None,
+    pid_sail=None,
+    stats_out=None,
+    lookahead_time_s=None,
+    lookahead_dist_m=None,
+    heading_ref="tangent",
+):
+    """
+    If ``ref_point_arr`` is provided (shape: (N_steps+1, 2)), records the polyline lookahead
+    target ``(lx, ly)`` each timestep for plotting.
+    """
+    from path_guidance import crossed_lap_start_vertex
+    from simulation import sync_physics_environment
+
     t1 = perf_counter()
     last_reset_time = 0.0
     last_planner_update_time = 0.0
@@ -526,7 +1221,46 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
     # command smoothing (low-pass) to reduce oscillations
     last_applied_rudder = environment[RUDDER_ANGLE]
     last_applied_sail = environment[SAIL_ANGLE]
-    cmd_smooth_alpha = 0.1  # lower -> heavier smoothing
+    cmd_smooth_alpha = 0.01  # lower -> heavier smoothing
+    trajectory = np.asarray(trajectory, dtype=float)
+    path_closed = _infer_polyline_closed(trajectory)
+    n_traj = int(trajectory.shape[0])
+    if n_traj > MAX_CONTROL_TRAJ_POINTS:
+        print(
+            f"Control loop: downsampled trajectory {n_traj} -> {MAX_CONTROL_TRAJ_POINTS} "
+            f"waypoints (use fewer --traj-points for faster runs)."
+        )
+        trajectory = _downsample_trajectory(trajectory, MAX_CONTROL_TRAJ_POINTS)
+    path_geom = _prepare_polyline_geometry(trajectory, path_closed)
+    # On closed loops, track forward arc length from vertex 0; reset each lap at first vertex.
+    path_s_progress = 0.0 if path_closed else None
+    lap_count = 0
+    start_xy = (
+        float(path_geom.traj[0, 0]),
+        float(path_geom.traj[0, 1]),
+    )
+    lap_capture_m = float(os.environ.get("SAILBOAT_LAP_CAPTURE_M", "25"))
+    lap_reset_enabled = os.environ.get("SAILBOAT_LAP_RESET", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+    checkpoint_tracker = None
+    checkpoint_geom = None
+    tacking_guidance = os.environ.get("SAILBOAT_TACKING_GUIDANCE", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    committed_tack = None
+    prev_committed_tack = None
+    tack_switch_count = 0
+    mpc_debug = False
+    mpc_use_forward_buffer = _mpc_forward_buffer_enabled(path_closed, mpc_tracker)
+    mpc_buffer_size = _mpc_forward_buffer_size()
+    if mpc_use_forward_buffer and not os.environ.get("SAILBOAT_MPC_QUIET"):
+        print(
+            "MPC forward buffer: %d waypoints along path (SAILBOAT_MPC_BUFFER_SIZE); "
+            "no global nearest_waypoint."
+            % mpc_buffer_size
+        )
+
     if sim_obstacles:
         try:
             obs_list = environment[OBSTACLES] if OBSTACLES < len(environment) else None
@@ -545,6 +1279,8 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
         except Exception:
             obs_list = None
             obstacle_positions = None
+
+    sync_physics_environment(environment)
 
     for i in range(N_steps):
         # prepare defaults for gusts
@@ -595,44 +1331,146 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
         # rudder_angle calculation
         speed = sqrt(x[VEL_X, i]**2 + x[VEL_Y, i]**2) 
         drift = arctan2(x[VEL_Y, i], x[VEL_X, i])
-        # Use Python's built-in max (not numpy.max which was imported via `from numpy import *`)
-        lookahead_dist = builtins.max(20.0, float(speed) * 5.0)
-        # Ensure trajectory is a numpy array (generate_global_trajectory returns a list)
-        if not isinstance(trajectory, np.ndarray):
-            trajectory = np.array(trajectory)
-        # current boat position
-        pos = np.array([x[POS_X, i], x[POS_Y, i]])
-        # global_path: Nx2 or Nx3 array of waypoints
-        dists = np.linalg.norm(trajectory[:, :2] - pos[:2], axis=1)
-        candidates = np.where(dists > lookahead_dist)[0]
-        if len(candidates) == 0:
-            idx = -1  # Use last waypoint if none farther than lookahead
-        else:
-            idx = candidates[0]
-        global_Ref_local = trajectory[idx]
-        ##ref_heading = mpc_solver(pos_x, pos_y, yaw, vel_x, vel_y, roll, pitch, vel_z, roll_rate, pitch_rate, yaw_rate,
-        ##look_ahead_point, environment: dict, current_sail_angle, current_rudder_angle, prev_heading_reference,cur_time ):
-        ##  
+        px = float(x[POS_X, i])
+        py = float(x[POS_Y, i])
 
-        # nearest_waypoint expects a sequence of hashable waypoints for the `visited` set check
-        waypoints_tuples = [ (float(pt[0]), float(pt[1])) for pt in trajectory[:, :2] ]
-        idx, wp = nearest_waypoint( [x[POS_X, i], x[POS_Y, i]], waypoints_tuples, visited)
-
-        dist = math.sqrt( (wp[0]-x[POS_X, i])**2 + (wp[1]-x[POS_Y, i])**2 )
-                  
-        if dist < 10:
-            next_wp = (int(idx) + 1) % len_wp
+        # Polyline lookahead (heading / plots). MPC uses forward buffer or nearest_waypoint.
+        # SMC: sample the path a future time T (or a fixed L) ahead of the projection.
+        if lookahead_dist_m is not None:
+            lookahead_dist = builtins.max(1.0, float(lookahead_dist_m))
+        elif lookahead_time_s is not None:
+            lookahead_dist = builtins.max(80.0, float(speed) * float(lookahead_time_s))
         else:
-            next_wp = idx
-        #next_wp = (int(i)) % len_wp
-        #print('next wp', idx, wp, dist)
-        dx = float(trajectory[next_wp][0]) - float(x[POS_X, i])
-        dy = float(trajectory[next_wp][1]) - float(x[POS_Y, i])
-        ref_head_glob = math.atan2(dy, dx)
+            lookahead_dist = builtins.max(10.0, float(speed) * 5.0)
+        s_cap = None
+        if checkpoint_tracker is not None and checkpoint_geom is not None:
+            s_cap = checkpoint_tracker.target_arc_length(checkpoint_geom, path_s_progress)
+        lx, ly, _wp_look, s_proj, s_lo, ref_head_glob = _lookahead_polyline_target(
+            path_geom, px, py, lookahead_dist, path_s_progress, s_cap=s_cap
+        )
+        ref_head_used = float(ref_head_glob)
+        if str(heading_ref).strip().lower() == "los":
+            dx, dy = float(lx) - px, float(ly) - py
+            if math.hypot(dx, dy) > 1e-3:
+                ref_head_used = math.atan2(dy, dx)
+        if tacking_guidance:
+            from path_guidance import (
+                point_at_arc_length_geom,
+                project_point_on_polyline_geom,
+                tangent_heading_at_arc_length_geom,
+            )
+
+            nogo_half = math.pi / 4.0
+            tack_corridor = 15.0
+            s_near, _, _ = project_point_on_polyline_geom(path_geom, px, py)
+            t_near = tangent_heading_at_arc_length_geom(path_geom, s_near)
+            nx, ny, _ = point_at_arc_length_geom(path_geom, s_near)
+            signed_ct = -(px - nx) * math.sin(t_near) + (py - ny) * math.cos(t_near)
+            tw = environment[TRUE_WIND] if environment[TRUE_WIND] is not None else wind
+            wind_from = float(tw.direction) + math.pi
+            if abs(_wrap_pi(ref_head_glob - wind_from)) < nogo_half:
+                h_plus = _wrap_pi(wind_from + nogo_half)
+                h_minus = _wrap_pi(wind_from - nogo_half)
+                if committed_tack is None or abs(signed_ct) > tack_corridor:
+                    want = -1.0 if signed_ct > 0.0 else 1.0
+                    if want * math.sin(_wrap_pi(h_plus - t_near)) >= want * math.sin(
+                        _wrap_pi(h_minus - t_near)
+                    ):
+                        new_tack = h_plus
+                    else:
+                        new_tack = h_minus
+                    if (
+                        prev_committed_tack is not None
+                        and abs(_wrap_pi(new_tack - prev_committed_tack)) > math.pi / 3.0
+                    ):
+                        tack_switch_count += 1
+                    committed_tack = new_tack
+                    prev_committed_tack = committed_tack
+                ref_head_used = float(committed_tack)
+            else:
+                committed_tack = None
+                prev_committed_tack = None
+        if checkpoint_tracker is not None and checkpoint_geom is not None:
+            from path_guidance import arc_length_at_xy_forward
+
+            cap_info = checkpoint_tracker.update(px, py)
+            if cap_info["captured"]:
+                s_at = arc_length_at_xy_forward(
+                    checkpoint_geom,
+                    *checkpoint_tracker.checkpoints[int(cap_info["checkpoint_idx"])],
+                    path_s_progress,
+                )
+                path_s_progress = float(s_at) % max(path_geom.perim, 1e-9)
+                visited.clear()
+                if not os.environ.get("SAILBOAT_MPC_QUIET"):
+                    nxt_x, nxt_y = checkpoint_tracker.current_xy()
+                    print(
+                        "Checkpoint %d captured -> next target (%.0f, %.0f)"
+                        % (int(cap_info["checkpoint_idx"]), nxt_x, nxt_y)
+                    )
+                if cap_info["lap_completed"]:
+                    lap_count += 1
+                    if not os.environ.get("SAILBOAT_MPC_QUIET"):
+                        print("Lap %d complete (all checkpoints rounded)" % lap_count)
+            else:
+                path_s_progress = float(s_proj)
+        elif (
+            path_closed
+            and lap_reset_enabled
+            and path_s_progress is not None
+            and crossed_lap_start_vertex(
+                float(path_s_progress),
+                float(s_proj),
+                path_geom.perim,
+                px,
+                py,
+                start_xy,
+                capture_m=lap_capture_m,
+            )
+        ):
+            path_s_progress = float(s_proj) % max(path_geom.perim, 1e-9)
+            visited.clear()
+            lap_count += 1
+            if not os.environ.get("SAILBOAT_MPC_QUIET"):
+                print(
+                    "Lap %d: reset path progress at first vertex (s=%.1f m)"
+                    % (lap_count, path_s_progress)
+                )
+        else:
+            path_s_progress = float(s_proj)
+        mpc_traj_local = None
+        if mpc_use_forward_buffer:
+            mpc_traj_local, next_wp, s_buf = _forward_path_buffer(
+                path_geom, px, py, mpc_buffer_size, path_s_progress, s_cap=s_cap
+            )
+            path_s_progress = float(s_buf)
+        else:
+            len_wp = int(trajectory.shape[0])
+            waypoints_tuples = [(float(pt[0]), float(pt[1])) for pt in trajectory[:, :2]]
+            idx, wp = nearest_waypoint([px, py], waypoints_tuples, visited)
+            dist_wp = math.hypot(wp[0] - px, wp[1] - py)
+            if dist_wp < 10.0:
+                next_wp = (int(idx) + 1) % len_wp
+            else:
+                next_wp = int(idx)
+        global_Ref_local = np.array(trajectory[next_wp], dtype=float, copy=True)
+        if mpc_traj_local is not None and mpc_traj_local.shape[0] > next_wp:
+            global_Ref_local[0] = float(mpc_traj_local[next_wp, 0])
+            global_Ref_local[1] = float(mpc_traj_local[next_wp, 1])
+        if global_Ref_local.size >= 2:
+            global_Ref_local[0] = lx
+            global_Ref_local[1] = ly
+
+        if ref_point_arr is not None:
+            try:
+                ref_point_arr[i, 0] = float(lx)
+                ref_point_arr[i, 1] = float(ly)
+            except Exception:
+                pass
         # record scalar reference heading for plotting / analysis
         if ref_heading_arr is not None:
             try:
-                ref_heading_arr[i] = ref_head_glob
+                ref_heading_arr[i] = ref_head_used
             except Exception:
                 pass
 
@@ -653,7 +1491,37 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
                 ref_head = ref_head_glob
                 print("\n❌ MPC Solver Failed (old Opti MPC):", e)
 
-        PI_controller = controller.control(ref_head_glob, x[YAW, i], x[YAW_RATE, i], speed, x[ROLL, i], drift_angle=drift)
+        if hasattr(controller, "set_plant_context"):
+            controller.set_plant_context(x[:, i], environment, current_time)
+        cte_signed = 0.0
+        if getattr(controller, "cascade", False):
+            try:
+                geom = _prepare_polyline_geometry(np.asarray(trajectory, dtype=float), False)
+                s_proj, _, _ = _project_point_on_polyline_geom(
+                    geom, float(x[POS_X, i]), float(x[POS_Y, i])
+                )
+                # Signed CTE (+ left of tangent), matching the RL env path frame.
+                from path_guidance import (
+                    point_at_arc_length_geom,
+                    tangent_heading_at_arc_length_geom,
+                )
+                qx, qy, _ = point_at_arc_length_geom(geom, float(s_proj))
+                th = float(tangent_heading_at_arc_length_geom(geom, float(s_proj)))
+                cte_signed = float(
+                    -math.sin(th) * (float(x[POS_X, i]) - float(qx))
+                    + math.cos(th) * (float(x[POS_Y, i]) - float(qy))
+                )
+            except Exception:
+                cte_signed = 0.0
+        PI_controller = controller.control(
+            ref_head_used,
+            x[YAW, i],
+            x[YAW_RATE, i],
+            speed,
+            x[ROLL, i],
+            drift_angle=drift,
+            cross_track=cte_signed,
+        )
 
         rudder_cmd = environment[RUDDER_ANGLE]
         sail_cmd = environment[SAIL_ANGLE]
@@ -669,36 +1537,110 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
             except Exception as e:
                 pass  # Silently fall back to global trajectory
         
-        # Use local waypoints from path planner if available, otherwise fall back to global trajectory
-        traj_np = local_waypoints if local_waypoints is not None else (np.array(global_traj) if not isinstance(global_traj, np.ndarray) else global_traj)
+        # MPC: forward buffer, path-planner segment, or full global trajectory
+        if local_waypoints is not None:
+            traj_np = np.asarray(local_waypoints, dtype=float)
+        elif mpc_traj_local is not None:
+            traj_np = mpc_traj_local
+        else:
+            traj_np = np.asarray(trajectory, dtype=float)
         
         #print("Rudder Control - MPC", rudder_cmd, " Heading Control - PI", PI_controller)
         # use the (possibly gust-perturbed) true wind from the environment
         current_wind = environment[TRUE_WIND] if environment[TRUE_WIND] is not None else wind
         apparent_wind = calculate_apparent_wind(x[YAW, i], x[VEL_X, i], x[VEL_Y, i], current_wind, x[ROLL, i])
+        if wind_log_arr is not None:
+            try:
+                wind_log_arr[i, 0] = float(current_wind.strength)
+                wind_log_arr[i, 1] = float(math.degrees(current_wind.direction))
+            except Exception:
+                pass
+        if apparent_wind_log_arr is not None:
+            apparent_wind_log_arr[i, 0] = float(apparent_wind.speed)
+            apparent_wind_log_arr[i, 1] = float(apparent_wind.angle)
         # Call MPC tracker (if provided) to compute optimal rudder/sail commands
         mpc_yaw = None  # Initialize to avoid UnboundLocalError
         if mpc_tracker is not None:
             try:
+                _mpc_kw = {}
+                if getattr(mpc_tracker.cfg, "reference_mode", "waypoint") == "arclength":
+                    if mpc_traj_local is not None:
+                        _mpc_kw = dict(
+                            s_path_start=0.0,
+                            path_closed=False,
+                            speed_hint=speed,
+                        )
+                    else:
+                        _mpc_kw = dict(
+                            s_path_start=s_lo,
+                            path_closed=path_closed,
+                            speed_hint=speed,
+                        )
                 rudder_cmd_mpc, sail_cmd_mpc, ok, mpc_yaw = mpc_tracker.solve(
-                    traj_np, next_wp, environment, current_time, True, x[:, i])
+                    traj_np,
+                    int(next_wp),
+                    environment,
+                    current_time,
+                    True,
+                    x[:, i],
+                    **_mpc_kw,
+                )
+                if mpc_debug:
+                    print("Next WP:", next_wp, trajectory[next_wp])
+                    print("Current State:", x[:, i])
+                    print("Rudder Command MPC:", rudder_cmd_mpc)
+                    print("Sail Command MPC:", sail_cmd_mpc)
+                    print("MPC Yaw:", mpc_yaw)
+                    print("MPC OK:", ok)
+                    print("Relative Heading with wind direction:", x[YAW, i] - apparent_wind.angle)
                 if ok:
                     rudder_cmd = rudder_cmd_mpc
                     sail_cmd = sail_cmd_mpc
             except Exception as e:
-                # fallback to previous behavior on error
-                pass
-        
+                if mpc_debug:
+                    print("MPC Error:", e)
+                    print("MPC Error Type:", type(e))
+                    print("MPC Error Message:", str(e))
+
+        # Non-MPC baseline: heading PI (``heading_controller``) or explicit ``LinearHeadingPID``.
+        if mpc_tracker is None:
+            if pid_heading is not None:
+                rudder_cmd = pid_heading.rudder_command(
+                    ref_head_glob,
+                    x[YAW, i],
+                    x[YAW_RATE, i],
+                    speed,
+                    x[ROLL, i],
+                    drift_angle=drift,
+                )
+            else:
+                rudder_cmd = PI_controller
 
         if i % int(sail_sampletime / sampletime) == 0:
             direct_sail = sail_angle(apparent_wind.angle, apparent_wind.speed, SAIL_STRETCHING)
-            #print(" Sail Command:", sail_cmd*180/pi, " Sail Angle Direct:", direct_sail*180/pi)
+            if (
+                mpc_tracker is None
+                and predefined_sail_angle is None
+                and pid_sail is not None
+            ):
+                from simulation import SAIL_STATE
+
+                meas_sail = (
+                    float(x[SAIL_STATE, i])
+                    if actor_dynamics
+                    else float(environment[SAIL_ANGLE])
+                )
+                sail_cmd = pid_sail.sail_command(float(direct_sail), meas_sail)
+            elif mpc_tracker is None and predefined_sail_angle is None:
+                sail_cmd = float(direct_sail)
         else:
             direct_sail = environment[SAIL_ANGLE]
             direct_sail = sail_angle(apparent_wind.angle, apparent_wind.speed, SAIL_STRETCHING)
+            # origin/main: hold last applied actuators between sail sample steps
             rudder_cmd = environment[RUDDER_ANGLE]
             sail_cmd = environment[SAIL_ANGLE]
         ##sail_opt = sail_angle_optimal(apparent_wind.angle, x[VEL_X, i], x[VEL_Y, i], x[ROLL, i])
+        sync_physics_environment(environment)
         integrator.integrate(integrator.t+sampletime)
         t[i+1] = integrator.t
         x[:, i+1] = integrator.y
@@ -746,6 +1688,23 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
                     obs.random_reset( (pos[0] - 15,pos[0] + 15),(pos[1] - 10,pos[1] + 10), 10)
     #'computation time', perf_counter()-t1)
     # forces (post-processing). Use GPU backend arrays when available.
+    # If we recorded followed reference points, avoid leaving the last entry at (0,0)
+    # (which can look like the boat "targets origin" on the plot).
+    if ref_point_arr is not None and N_steps > 0:
+        try:
+            ref_point_arr[N_steps, :] = ref_point_arr[N_steps - 1, :]
+        except Exception:
+            pass
+    if wind_log_arr is not None and N_steps > 0:
+        try:
+            wind_log_arr[N_steps, :] = wind_log_arr[N_steps - 1, :]
+        except Exception:
+            pass
+    if apparent_wind_log_arr is not None and N_steps > 0:
+        try:
+            apparent_wind_log_arr[N_steps, :] = apparent_wind_log_arr[N_steps - 1, :]
+        except Exception:
+            pass
     sail_force = xp.zeros((2, x.shape[1]))
     keel = xp.zeros((2, x.shape[1]))
     separation = xp.zeros((x.shape[1],))
@@ -772,6 +1731,8 @@ def simulate(N_steps, x, t, r, sail, environment, controller, integrator, sample
         except Exception:
             pass
         
+    if stats_out is not None:
+        stats_out["n_tacks"] = int(tack_switch_count)
     return x, t, separation, keel, sail_force, sail, r, obstacle_positions
 
 class simple_integrator(object):

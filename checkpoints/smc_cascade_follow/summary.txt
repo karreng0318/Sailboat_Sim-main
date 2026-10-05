@@ -1,0 +1,8 @@
+path  wind   mode            progress  cte_rms  |cmd|
+--------------------------------------------------------------
+   1   -135  follow            52.2%     11.7    0.0
+   1    -45  follow            99.4%      5.9    0.0
+   1      0  follow           100.0%      5.5    0.0
+   1     45  follow           100.0%      5.6    0.0
+
+policy − follow (negative CTE delta = RL better):

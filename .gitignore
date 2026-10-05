@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+*.log
+.DS_Store
+rl_models_*/
+!checkpoints/
+checkpoints/**/best/
+checkpoints/**/*.zip
+*.npz
+.pytest_cache/
+.mypy_cache/

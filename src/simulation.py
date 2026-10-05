@@ -665,6 +665,21 @@ environment = [INITIAL_SAIL_ANGLE,
                 INITIAL_WATER_CURRENT_DIRECTION)]
 
 
+def sync_physics_environment(src) -> None:
+    """
+    Copy runtime environment into the module-level ``environment`` used by ``solve()``.
+
+    ``run.simulate`` and helpers may pass a separate list; the ODE always reads
+    ``simulation.environment``. Call this before each physics step so actuators,
+    wind, waves, and current match the controller.
+    """
+    environment[SAIL_ANGLE] = src[SAIL_ANGLE]
+    environment[RUDDER_ANGLE] = src[RUDDER_ANGLE]
+    environment[TRUE_WIND] = src[TRUE_WIND]
+    environment[WAVE] = src[WAVE]
+    environment[WATER_CURRENT] = src[WATER_CURRENT]
+
+
 ###################################################################################################
 # Simulate for a given timestep 
 def step(event):
