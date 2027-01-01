@@ -134,6 +134,25 @@ DAMPING_INVARIANT_YAW    = -(MOI_Z / YAW_TIMECONSTANT)
 DAMPING_INVARIANT_PITCH  = -2 * PITCH_DAMPING * sqrt(MOI_Y * MASS * GRAVITY * HYDROSTATIC_EFF_Y)
 DAMPING_INVARIANT_ROLL   = -2 * ROLL_DAMPING * sqrt(MOI_X * MASS * GRAVITY * HYDROSTATIC_EFF_X)
 
+# Roll-free plant used by the evaluation. The yaml value moi_x = 25.6 is the
+# Darmstadt simulator as published; it gives a 0.60 s roll period, shorter than
+# the shortest wave in the buoy spectrum. SAILBOAT_PLANT=shipped restores it
+# and the linear buoyancy, which can pull the hull downward once it clears the
+# water. The default keeps buoyancy at zero in that state and uses a wet roll
+# inertia from the hull breadth implied by the waterplane.
+#   k_wp = sqrt(geometrical_moi_x / waterline_area) = 0.40 m
+#   beam B = k_wp * sqrt(12) = 1.39 m   (rectangular waterplane)
+#   wet roll radius 0.70 B = 0.97 m     (Marchaj: yacht rig dominates roll inertia)
+#   I_xx = mass * 0.97**2 = 330 kg m^2  -> roll period about 2.1 s
+PLANT = os.environ.get("SAILBOAT_PLANT", "fixed").strip().lower()
+if PLANT not in ("fixed", "shipped"):
+    raise ValueError("SAILBOAT_PLANT must be 'fixed' or 'shipped'")
+MOI_X_SHIPPED = float(MOI_X)
+if PLANT == "fixed":
+    MOI_X = float(os.environ.get("SAILBOAT_MOI_X", "330"))
+    DAMPING_INVARIANT_ROLL = -2 * ROLL_DAMPING * sqrt(MOI_X * MASS * GRAVITY * HYDROSTATIC_EFF_X)
+BUOYANCY_NONNEG = PLANT == "fixed"
+
 
 ###################################################################################################
 # Structured data
@@ -481,6 +500,9 @@ def calculate_hydrostatic_force(pos_z, roll, pitch, wave_influence):
     return: The force applied on the boat by the waves
     '''
     force = HYDROSTATIC_INVARIANT_Z * (pos_z - wave_influence.height) + GRAVITY_FORCE
+    if BUOYANCY_NONNEG and force < 0.0:
+        # Hull clear of the water: buoyancy vanishes, it cannot pull down.
+        force = 0.0
     
     return HydrostaticForce(
         x=force * wave_influence.gradient_x,

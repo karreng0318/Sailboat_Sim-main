@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from collections import namedtuple
 from typing import Any, Optional, Sequence
 
@@ -86,14 +87,44 @@ def _deq_sparse(time, state):
     return diff
 
 
+def _deq_full(time, state):
+    """Full 6-DOF dynamics: roll, pitch and heave are integrated, not frozen."""
+    return solve(time, state)
+
+
+def _plant_deq():
+    """Paper plant (frozen roll/pitch/heave) unless SAILBOAT_ROLL_DOF=1."""
+    import os
+    return _deq_full if os.environ.get("SAILBOAT_ROLL_DOF", "0") == "1" else _deq_sparse
+
+
+def _rk4_step(deq, t: float, y: np.ndarray, dt: float) -> np.ndarray:
+    k1 = np.asarray(deq(t, y), dtype=float)
+    k2 = np.asarray(deq(t + 0.5 * dt, y + 0.5 * dt * k1), dtype=float)
+    k3 = np.asarray(deq(t + 0.5 * dt, y + 0.5 * dt * k2), dtype=float)
+    k4 = np.asarray(deq(t + dt, y + dt * k3), dtype=float)
+    return y + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+
 class _DopriIntegrator:
-    """``dopri5`` integrator — same as ``run.py`` ``init_integrator``."""
+    """``dopri5`` integrator — same as ``run.py`` ``init_integrator``.
+
+    dopri5 can exhaust its step budget on a smooth, finite state and then
+    leave time frozen. The episode keeps calling the controller and never
+    finishes. When that happens, the rest of the interval is taken with RK4
+    and dopri5 is restarted from the new state.
+    """
 
     def __init__(self, deq, x0, t0: float = 0.0):
         if _scipy_ode is None:
             raise RuntimeError("scipy required for match_run_py (dopri5 integrator)")
-        self.integrator = _scipy_ode(deq).set_integrator("dopri5", nsteps=50000)
+        self.deq = deq
+        # A doomed dopri5 call used to spend the full 50000-step budget, about
+        # 10 s, and then leave time frozen. A smaller budget still covers a
+        # normal 0.1 s step and lets the RK4 recovery start promptly.
+        self.integrator = _scipy_ode(deq).set_integrator("dopri5", nsteps=4000)
         self.integrator.set_initial_value(np.asarray(x0, dtype=float), float(t0))
+        self.rk4_recoveries = 0
 
     @property
     def t(self) -> float:
@@ -107,7 +138,23 @@ class _DopriIntegrator:
         self.integrator.set_initial_value(np.asarray(x0, dtype=float), float(t0))
 
     def integrate(self, end_time: float):
-        self.integrator.integrate(float(end_time))
+        end_time = float(end_time)
+        self.integrator.integrate(end_time)
+        if self.integrator.successful() and float(self.integrator.t) >= end_time - 1e-9:
+            return
+        t = float(self.integrator.t)
+        y = np.asarray(self.integrator.y, dtype=float).copy()
+        if not np.isfinite(y).all():
+            return
+        self.rk4_recoveries += 1
+        while t < end_time - 1e-12:
+            dt = min(0.02, end_time - t)
+            y_next = _rk4_step(self.deq, t, y, dt)
+            if not np.isfinite(y_next).all():
+                break
+            y = y_next
+            t += dt
+        self.integrator.set_initial_value(y, t)
 
 
 class _EulerIntegrator:
@@ -1105,14 +1152,29 @@ class SailboatGymEnv(gym.Env):
         )
         self._gust_gen, self._gust_reset_interval = create_gust_generator()
         self._gust_last_reset_time = 0.0
+        if hasattr(self._gust_gen, "bind"):
+            # Buoy disturbance: waves follow the same episode's wind and are
+            # anchored to this episode's wind heading (relative angles kept).
+            sim_module.environment[sim_module.WAVE] = self._gust_gen.bind(w_dir)
         sim_module.environment[SAIL_ANGLE] = 48.0 * math.pi / 180.0
         sim_module.environment[RUDDER_ANGLE] = 0.0
 
         x0 = self._initial_state()
+        # Start floating on the local wave. z = 0 with the surface already
+        # displaced leaves the hull clear of the water on the first step.
+        if (
+            os.environ.get("SAILBOAT_ROLL_DOF", "0") == "1"
+            and getattr(sim_module, "PLANT", "shipped") == "fixed"
+        ):
+            wave = sim_module.environment[sim_module.WAVE]
+            surface = getattr(wave, "surface", None)
+            if callable(surface):
+                eta, _, _ = surface(float(x0[sim_module.POS_X]), float(x0[sim_module.POS_Y]), 0.0)
+                x0[sim_module.POS_Z] = float(eta)
         if self.match_run_py and not self.fast_integrator:
-            self._integrator = _DopriIntegrator(_deq_sparse, x0, 0.0)
+            self._integrator = _DopriIntegrator(_plant_deq(), x0, 0.0)
         else:
-            self._integrator = _EulerIntegrator(_deq_sparse)
+            self._integrator = _EulerIntegrator(_plant_deq())
             self._integrator.set_initial_value(x0, 0.0)
         self._step_count = 0
         self._path_s_progress = 0.0
